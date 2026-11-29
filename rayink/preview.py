@@ -9,12 +9,13 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from . import art, geometry, optics
+from . import art, geometry, optics, udf
 from .ref.bdconst import CLUSTER_USER_BYTES, RUB_CBS, WOBBLE_CBS
 
 # Disc canvas palette (linear/sRGB display tones for non-artwork regions)
 BG_OUTER = (0.10, 0.10, 0.12)
 BG_DISC = (0.20, 0.21, 0.24)
+BG_DATA = (0.25, 0.32, 0.42)
 BG_HOLE = (0.05, 0.05, 0.06)
 
 # Benchmark reference throughput from README (16-thread Zen 3 CPU)
@@ -54,6 +55,7 @@ def plan_layout(
     img_size=None,
     r_fit=None,
     source_kind="image",
+    hybrid_plan=None,
 ):
     """Compute effective disc layout, storage/runtime estimates, and pitfall warnings."""
     sp = geometry.Spiral(geo)
@@ -61,8 +63,35 @@ def plan_layout(
     r_first = float(sp.radius_of_cluster(off))
     r_last = float(sp.radius_of_cluster(off + user_clusters))
 
-    r_in_eff = max(float(r_in), r_first) if r_in else r_first
-    r_out_eff = min(float(r_out), r_last) if r_out else r_last
+    warnings = []
+    if hybrid_plan is not None:
+        r_in_eff = float(hybrid_plan["art_r_in_mm"])
+        r_out_eff = float(hybrid_plan["art_r_out_mm"])
+        first_cluster = int(hybrid_plan["art_first_cluster"])
+        clusters_eff = int(hybrid_plan["art_clusters"])
+        total_clusters = int(hybrid_plan["total_clusters"])
+        r_written = float(sp.radius_of_cluster(off + total_clusters))
+        warnings.extend(hybrid_plan.get("warnings", []))
+    else:
+        r_in_eff = max(float(r_in), r_first) if r_in else r_first
+        r_out_eff = min(float(r_out), r_last) if r_out else r_last
+        first_cluster = 0
+        if r_in and float(r_in) < r_first - 1e-6:
+            warnings.append("--r-in %.3f mm is inside LBA 0 (%.3f mm); clamped to %.3f mm" % (r_in, r_first, r_in_eff))
+        if r_out and float(r_out) > r_last + 1e-6:
+            warnings.append("--r-out %.3f mm exceeds user area (%.3f mm); clamped to %.3f mm" % (r_out, r_last, r_out_eff))
+        clusters_eff = min(
+            int(clusters) if clusters else art.clusters_for_radius(geo, r_out_eff, lba0_psn, user_clusters),
+            int(user_clusters),
+        )
+        total_clusters = clusters_eff
+        r_written = float(sp.radius_of_cluster(off + clusters_eff))
+        if r_written < r_out_eff - 0.05:
+            warnings.append(
+                "clusters=%d stops at r=%.3f mm before --r-out %.3f mm; outer annulus will stay unwritten"
+                % (clusters_eff, r_written, r_out_eff)
+            )
+
     if r_out_eff <= r_in_eff:
         raise ValueError(
             "effective outer radius %.3f mm must be larger than inner radius %.3f mm" % (r_out_eff, r_in_eff)
@@ -75,25 +104,9 @@ def plan_layout(
             % (art.RADIAL_MIN_W, r_out_eff - r_in_eff)
         )
 
-    clusters_eff = min(
-        int(clusters) if clusters else art.clusters_for_radius(geo, r_out_eff, lba0_psn, user_clusters),
-        int(user_clusters),
-    )
-    r_written = float(sp.radius_of_cluster(off + clusters_eff))
-    gib = clusters_eff * CLUSTER_USER_BYTES / (2 ** 30)
+    gib = total_clusters * CLUSTER_USER_BYTES / (2 ** 30)
     est_minutes_16t = clusters_eff / REF_CLUSTERS_PER_SEC / 60.0
     dark_arcs = dark_arc_radii(geo, r_in_eff, r_out_eff)
-
-    warnings = []
-    if r_in and float(r_in) < r_first - 1e-6:
-        warnings.append("--r-in %.3f mm is inside LBA 0 (%.3f mm); clamped to %.3f mm" % (r_in, r_first, r_in_eff))
-    if r_out and float(r_out) > r_last + 1e-6:
-        warnings.append("--r-out %.3f mm exceeds user area (%.3f mm); clamped to %.3f mm" % (r_out, r_last, r_out_eff))
-    if r_written < r_out_eff - 0.05:
-        warnings.append(
-            "clusters=%d stops at r=%.3f mm before --r-out %.3f mm; outer annulus will stay unwritten"
-            % (clusters_eff, r_written, r_out_eff)
-        )
 
     info = dict(
         media=media,
@@ -105,7 +118,9 @@ def plan_layout(
         r_in_mm=r_in_eff,
         r_out_mm=r_out_eff,
         r_written_mm=r_written,
+        first_cluster=first_cluster,
         clusters=int(clusters_eff),
+        total_clusters=int(total_clusters),
         gib=float(gib),
         est_minutes_16t=float(est_minutes_16t),
         dark_arcs=dark_arcs,
@@ -114,6 +129,8 @@ def plan_layout(
         color_blocks=int(color_blocks),
         warnings=warnings,
     )
+    if hybrid_plan is not None:
+        info["hybrid"] = {k: v for k, v in hybrid_plan.items() if not k.startswith("_")}
 
     if source_kind == "image" and img_size is not None:
         src_w, src_h = int(img_size[0]), int(img_size[1])
@@ -305,11 +322,16 @@ def sample_disc_testcard(kind, size, r_in, r_out, view_mm=60.0):
     return rgb, active, active.copy()
 
 
-def _base_disc_canvas(r):
-    """Create neutral physical disc background (hole / plastic / outer frame)."""
+def _base_disc_canvas(r, data_ring_mm=None, meta_ring_mm=None):
+    """Create neutral physical disc background (hole / plastic / reserved data ring / outer frame)."""
     canvas = np.empty(r.shape + (3,), dtype=np.float64)
     canvas[:] = BG_OUTER
     canvas[(r >= 7.5) & (r <= 60.0)] = BG_DISC
+    for ring_mm in (data_ring_mm, meta_ring_mm):
+        if ring_mm is not None:
+            r0, r1 = float(ring_mm[0]), float(ring_mm[1])
+            if r1 > r0:
+                canvas[(r >= r0) & (r < r1)] = BG_DATA
     canvas[r < 7.5] = BG_HOLE
     return canvas
 
@@ -383,15 +405,17 @@ def evaluate_disc(
     phase=None,
     view_deg=0.0,
     view_mm=60.0,
+    data_ring_mm=None,
+    meta_ring_mm=None,
 ):
     """Render target/predict/gamut/viewing-angle panels and collect diagnostic metrics."""
     size = target_rgb.shape[0]
     _x, _y, r, az = disc_canvas_grid(size, view_mm)
 
-    target_img = _base_disc_canvas(r)
-    predict_img = _base_disc_canvas(r)
-    gamut_img = _base_disc_canvas(r)
-    view_img = _base_disc_canvas(r)
+    target_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
+    predict_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
+    gamut_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
+    view_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
 
     n_active = int(active_mask.sum())
     if n_active == 0:
@@ -502,6 +526,24 @@ def draw_overlays(rgb, layout_info, view_mm=60.0):
     if abs(layout_info["r_out_mm"] - layout_info["r_last_mm"]) > 0.05:
         rp = layout_info["r_out_mm"] * px_per_mm
         draw.ellipse([c - rp, c - rp, c + rp, c + rp], outline=(110, 255, 140), width=1)
+
+    # Reserved real-data ring overlay (hybrid data + artwork discs)
+    hyb = layout_info.get("hybrid")
+    if hyb is not None and hyb["data_r_out_mm"] > hyb["data_r_in_mm"]:
+        for r_mm in (hyb["data_r_in_mm"], hyb["data_r_out_mm"]):
+            rp = r_mm * px_per_mm
+            draw.ellipse([c - rp, c - rp, c + rp, c + rp], outline=(110, 185, 255), width=2)
+        r_mid = 0.5 * (hyb["data_r_in_mm"] + hyb["data_r_out_mm"]) * px_per_mm
+        lbl = "DATA %s" % udf.format_size(hyb["data_bytes"])
+        draw.text(
+            (c, c + r_mid),
+            lbl,
+            fill=(165, 215, 255),
+            font=font,
+            anchor="mm",
+            stroke_width=2,
+            stroke_fill=(15, 16, 20),
+        )
 
     # Integer-cluster parity dark arcs (3c, 4c, 5c...)
     for arc in layout_info.get("dark_arcs", []):

@@ -6,10 +6,15 @@ This guide covers calibrating spiral geometry with **[DiscImageStudio](https://g
 
 ## 1. Raw Burning Requirements (Critical)
 
-A RayInk `.img` file is **raw user data starting at LBA 0**—it has **no filesystem** (no UDF/ISO9660).
+RayInk generates two kinds of disc images, and **both** must be written **raw starting at LBA 0**:
 
-1. **Write raw sectors from LBA 0**: Never let the OS or burning tool wrap the image in a filesystem or shift the starting LBA.
+- **Artwork-only `.img` files**: **raw user data starting at LBA 0** with **no filesystem** (no UDF/ISO9660).
+- **Hybrid `.iso` images (`--data` / `--base-iso`)**: complete disc images that **embed a UDF 2.01 / ISO filesystem starting at LBA 0** alongside the cluster-aligned diffraction artwork rings.
+
+1. **Write raw sectors from LBA 0**: Never let the OS or burning tool wrap the image in an extra filesystem, remaster the ISO tree, or shift the starting LBA.
 2. **Match `LBA 0 ↔ PSN` exactly**: The Blu-ray scrambler seed and BIS addresses depend on the Physical Sector Number (PSN) of each cluster. If the disc's LBA 0 PSN differs from the value used during generation, every designed frame scrambles into random noise (diffraction power drops from 0.73 to < 0.01).
+
+> **Warning — `--media bd-r` Hybrid `.iso` Images Still Require Unformatted Raw Burning (No Spare Areas):** Even though `--data` / `--base-iso` outputs a mountable `.iso`, burning a `--media bd-r` hybrid `.iso` (`LBA 0 = PSN 0x100000`) with a GUI ISO burner or tool that allocates default BD-R spare areas (such as `growisofs` defaults) leaves the UDF/ISO filesystem readable while scrambling every artwork ring into noise. Burn `--media bd-r` images (both `.img` and `.iso`) unformatted without spare areas (e.g., via `cdrskin` or `xorrecord`).
 
 | Media | `--media` | Default `LBA 0` PSN | User Area | Burning Notes |
 |---|---|---|---|---|
@@ -17,7 +22,7 @@ A RayInk `.img` file is **raw user data starting at LBA 0**—it has **no filesy
 | **BD-RE (25 GB, default spare areas)** | `bd-re` | `0x120000` | 369,568 clusters (11,826,176 sectors) | Standard formatted BD-RE reserves 4,096 inner + 8,192 outer spare clusters (`11,826,176` user sectors). Write raw `WRITE(10)` sectors from LBA 0 (e.g., via [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)'s BD-RE writer). |
 | **Custom spare layout** | — | `--lba0-psn 0x...` | `--user-clusters N` | Override both if your disc uses a non-default spare area layout. |
 
-> **Tip**: After burning, read the disc back and compare byte-for-byte against the `.img` file. This immediately catches accidental sector offsets, filesystem headers, or defect remapping.
+> **Tip**: After burning, read the disc back and compare byte-for-byte against the generated `.img` or `.iso` file. This immediately catches accidental sector offsets, filesystem headers, or defect remapping.
 
 ---
 

@@ -118,7 +118,36 @@ rayink generate --image pic.png --out out/art.img \
 
 Replace `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` with the values calibrated in Step 2 (for example, `24.6025323062103,58.246001370414724,12219392` for a specific calibrated disc batch).
 
-### 4. Verify & Burn Raw
+### 4. Hybrid Data + Artwork Discs (Optional)
+
+You can reserve a concentric ring on the disc for ordinary readable files (videos, photos, archives, or a `BDMV/` folder) while filling the remaining disc area with diffraction artwork. RayInk includes a zero-dependency **UDF 2.01** image builder (supports Unicode filenames and files > 4 GiB, readable on Windows, macOS, and Linux) and also supports appending artwork after an existing `--base-iso`:
+
+```bash
+# Preview where the reserved data ring and artwork ring sit before generating
+rayink preview --image pic.png --data ./my_videos --out out/preview.png \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring inner --volume-label MY_DISC
+
+# Generate a hybrid UDF 2.01 image (data on inner ring, artwork on outer ring)
+rayink generate --image pic.png --data ./my_videos --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring inner --volume-label MY_DISC
+
+# Or place user files on the outer border so the artwork fills the inner/middle disc
+rayink generate --image pic.png --data ./my_videos --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring outer --volume-label MY_DISC
+
+# Or fill unused outer space of a pre-built ISO/UDF image with artwork
+rayink generate --image pic.png --base-iso existing.iso --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
+```
+
+Pass `--data` multiple times to include several files or directories. `rayink verify --job out/hybrid.iso.job.json` verifies the Blu-ray diffraction artwork as well as the UDF 2.01 filesystem structure (for `--data` images).
+
+> **Warning — Burn `--media bd-r` Hybrid `.iso` Images Without Spare Areas:** Even though `--data` / `--base-iso` produces a mountable `.iso`, when generated with `--media bd-r` it **must still be burned to an unformatted BD-R without spare areas** (`LBA 0 = PSN 0x100000`, e.g., via `cdrskin` or `xorrecord` rather than GUI ISO burners or `growisofs` defaults). Otherwise, the UDF/ISO files will still mount normally while the shifted PSNs scramble every diffraction artwork cluster into random noise.
+
+### 5. Verify & Burn Raw
 
 ```bash
 # Independently simulate the burn and render out/art.img.preview.png
@@ -128,7 +157,7 @@ rayink verify --job out/art.img.job.json
 rayink verify --job out/art.img.job.json --gpu
 ```
 
-Burn `out/art.img` **raw starting at LBA 0** (no filesystem) with the exact `LBA 0 ↔ PSN` layout matching `--media`. See [`docs/burning-guide.md`](docs/burning-guide.md) before burning your first physical disc.
+Burn both artwork-only `.img` files (raw user data, no filesystem) and hybrid `.iso` images (embedded UDF/ISO starting at LBA 0) **raw starting at LBA 0** with the exact `LBA 0 ↔ PSN` layout matching `--media` (keeping `--media bd-r` discs unformatted with no spare areas). See [`docs/burning-guide.md`](docs/burning-guide.md) before burning your first physical disc.
 
 ---
 
