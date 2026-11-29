@@ -15,7 +15,7 @@ import os
 import sys
 import numpy as np
 from PIL import Image
-from . import art, geometry, optics, preview, profile, runner
+from . import art, geometry, optics, preview, profile, runner, udf
 from .ref.bdconst import *
 
 STRATS = [(c, p, t) for t in (0, 1) for p in (0, 1) for c in ("end", "pre", "peak", "sumsq")]
@@ -171,6 +171,14 @@ def _save_preview_png(path, rgb):
 
 def cmd_preview(a):
     geo, lba0, user = disc_setup(a)
+    hybrid = None
+    if a.data or a.base_iso:
+        hybrid = udf.plan_hybrid_layout(
+            geo, lba0, user,
+            data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
+            r_in=a.r_in, r_out=a.r_out, clusters=a.clusters, volume_label=a.volume_label,
+        )
+
     palette, phase, cal, mixer, light, K_eff, pal_kind = _load_preview_palette(a, geo)
 
     source_kind = "image" if a.image else ("testcard" if a.testcard else "radial-testcard")
@@ -186,7 +194,7 @@ def cmd_preview(a):
         r_in=a.r_in, r_out=a.r_out, clusters=a.clusters, media=a.media,
         color_blocks=a.color_blocks, cell_um=a.cell_um, nt=a.nt,
         stripe_tracks=a.stripe_tracks, img_size=img_size, r_fit=a.fit_radius,
-        source_kind=source_kind,
+        source_kind=source_kind, hybrid_plan=hybrid,
     )
 
     if source_kind == "image":
@@ -200,9 +208,20 @@ def cmd_preview(a):
             source_kind, a.size, info["r_in_mm"], info["r_out_mm"], view_mm=a.view_mm,
         )
 
+    data_ring_mm = (hybrid["data_r_in_mm"], hybrid["data_r_out_mm"]) if hybrid is not None else None
+    meta_ring_mm = (
+        (hybrid["meta_r_in_mm"], hybrid["meta_r_out_mm"])
+        if (
+            hybrid is not None
+            and hybrid.get("data_ring") == "outer"
+            and hybrid.get("meta_r_out_mm", 0.0) > hybrid.get("meta_r_in_mm", 0.0)
+        )
+        else None
+    )
     res = preview.evaluate_disc(
         target_rgb, active, covered, mixer, palette, K_eff, geo["cb_nm"],
         light=light, phase=phase, view_deg=a.view_deg, view_mm=a.view_mm,
+        data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm,
     )
 
     cov, _ = mixer.gamut_coverage()
@@ -223,10 +242,18 @@ def cmd_preview(a):
         "view": view_panel,
     }
     if a.mode == "sheet":
-        sub = (
-            "%s  r=%.2f..%.2f mm  %d clusters (%.2f GiB, ~%.0f min @16t)  gamut %.1f%%  contrast %.1f:1  OOG %.1f%%"
-            % (a.media.upper(), info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
-               info["est_minutes_16t"], 100.0 * cov, contrast, res["stats"]["out_of_gamut_pct"])
+        data_tag = ""
+        if hybrid is not None:
+            data_tag = "  data(%s)=%s (r=%.2f..%.2f mm)" % (
+                hybrid["data_ring"], udf.format_size(hybrid["data_bytes"]),
+                hybrid["data_r_in_mm"], hybrid["data_r_out_mm"],
+            )
+            sub_fmt = "%s  art r=%.2f..%.2f mm  %d art cl (%.2f GiB total, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
+        else:
+            sub_fmt = "%s  art r=%.2f..%.2f mm  %d cl (%.2f GiB, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
+        sub = sub_fmt % (
+            a.media.upper(), info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
+            info["est_minutes_16t"], data_tag, 100.0 * cov, res["stats"]["out_of_gamut_pct"],
         )
         out_img = preview.make_contact_sheet(
             [target_panel, predict_panel, view_panel, gamut_panel],
@@ -269,7 +296,17 @@ def cmd_preview(a):
     print("== preview (%s, %s palette, K=%.3f, %s) ==" % (a.media, pal_kind, K_eff, light))
     print("disc geometry  : r0=%.4f mm, LBA 0 (PSN 0x%06X) at %.4f mm, user end %.4f mm" % (
         info["r0_mm"], info["lba0_psn"], info["r_first_mm"], info["r_last_mm"]))
-    print("active burn    : r=%.3f .. %.3f mm, %d clusters (%.2f GiB), written to %.3f mm (~%.1f min on 16 threads)" % (
+    if hybrid is not None:
+        if hybrid["mode"] == "udf":
+            print("hybrid data    : UDF 2.01 label=%r (%s ring), %d file(s), %d dir(s), %s -> r=%.3f .. %.3f mm (%d clusters)" % (
+                hybrid["volume_label"], hybrid["data_ring"], hybrid["file_count"], hybrid["dir_count"],
+                udf.format_size(hybrid["data_bytes"]), hybrid["data_r_in_mm"], hybrid["data_r_out_mm"],
+                hybrid["data_clusters"]))
+        else:
+            print("hybrid data    : base ISO (%s) -> r=%.3f .. %.3f mm (%d clusters)" % (
+                udf.format_size(hybrid["data_bytes"]), hybrid["data_r_in_mm"], hybrid["data_r_out_mm"],
+                hybrid["data_clusters"]))
+    print("active burn    : r=%.3f .. %.3f mm, %d art clusters (total %.2f GiB), written to %.3f mm (~%.1f min on 16 threads)" % (
         info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"], info["r_written_mm"], info["est_minutes_16t"]))
     if info["dark_arcs"]:
         arcs_str = ", ".join("%dc: %.2f mm" % (x["k"], x["r_mm"]) for x in info["dark_arcs"])
@@ -291,17 +328,37 @@ def cmd_preview(a):
 def cmd_generate(a):
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
-    geo, palette, lock, strategy, cal, mixer = setup(a)
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
     batch_clusters = 1024 if (a.fast and a.batch_clusters == 0) else a.batch_clusters
-    _g, lba0, user = disc_setup(a)
+    geo, lba0, user = disc_setup(a)
     sp = geometry.Spiral(geo)
     off = geometry.zone_offset(lba0)
     r_first, r_last = float(sp.radius_of_cluster(off)), float(sp.radius_of_cluster(off + user))
-    # the picture can only start where the image starts: at LBA 0, which is not r0 when there is a spare area
-    r_in = max(a.r_in, r_first) if a.r_in else r_first
-    r_out = min(a.r_out, r_last) if a.r_out else r_last
-    clusters = min(a.clusters or art.clusters_for_radius(geo, r_out, lba0, user), user)
+
+    hybrid = None
+    if a.data or a.base_iso:
+        hybrid = udf.plan_hybrid_layout(
+            geo, lba0, user,
+            data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
+            r_in=a.r_in, r_out=a.r_out, clusters=a.clusters, volume_label=a.volume_label,
+            out_path=a.out,
+        )
+        for w in hybrid["warnings"]:
+            print("WARNING: %s" % w)
+        first_cluster = hybrid["art_first_cluster"]
+        clusters = hybrid["art_clusters"]
+        r_in = hybrid["art_r_in_mm"]
+        r_out = hybrid["art_r_out_mm"]
+    else:
+        # the picture can only start where the image starts: at LBA 0, which is not r0 when there is a spare area
+        first_cluster = 0
+        r_in = max(a.r_in, r_first) if a.r_in else r_first
+        r_out = min(a.r_out, r_last) if a.r_out else r_last
+        clusters = min(a.clusters or art.clusters_for_radius(geo, r_out, lba0, user), user)
+
+    _g, palette, lock, strategy, cal, mixer = setup(a)
+
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.image:
         Image.MAX_IMAGE_PIXELS = None
         img = Image.open(a.image)
@@ -316,7 +373,7 @@ def cmd_generate(a):
             a.out, img, mixer, palette, geo, r_in, r_out, clusters, lba0,
             r_fit=r_fit, mirror=a.mirror, rotate_turns=a.rotate, cell_um=a.cell_um,
             stripe_tracks=a.stripe_tracks, lock=lock, strategy=strategy, link=a.link,
-            threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
+            first_cluster=first_cluster, threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
             color_blocks=a.color_blocks, dither_cells=dither_cells,
             finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
         )
@@ -365,24 +422,46 @@ def cmd_generate(a):
         rr = g_in + (np.arange(nr) + 0.5) * cell
         srgb[(rr < r_in) | (rr > r_out)] = 0.0
         job = art.make_job(a.out, srgb, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
-                           strategy=strategy, link=a.link, threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
+                           strategy=strategy, link=a.link, first_cluster=first_cluster, threads=a.threads,
+                           gate_um=a.gate_um, phase=phase_model(a),
                            color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
                            finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters)
     meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um)
-    json.dump(meta, open(a.out + ".meta.json", "w"), indent=1)
+    if hybrid is not None:
+        meta["hybrid"] = udf.public_plan_summary(hybrid)
+    with open(a.out + ".meta.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=1)
     np.save(a.out + ".target.npy", srgb.astype(np.float32))
     print("palette:")
     print_palette(cal, mixer, a.K)
     print("%s: LBA 0 = PSN 0x%06X at r = %.4f mm, user area %d clusters up to r = %.4f mm" % (a.media, lba0, r_first, user, r_last))
-    print("generating %d clusters (%.2f GiB of user data, radius %.3f .. %.3f mm) -> %s" % (
-        clusters, clusters * 65536 / 2 ** 30, r_first, float(sp.radius_of_cluster(off + clusters)), a.out))
+    if hybrid is not None:
+        if hybrid["mode"] == "udf":
+            print("writing UDF 2.01 filesystem (%r, %s ring): %d file(s), %d dir(s), %s (r = %.3f .. %.3f mm) -> %s" % (
+                hybrid["volume_label"], hybrid["data_ring"], hybrid["file_count"], hybrid["dir_count"],
+                udf.format_size(hybrid["data_bytes"]), hybrid["data_r_in_mm"], hybrid["data_r_out_mm"], a.out))
+            udf.write_udf_image(a.out, hybrid)
+        else:
+            print("copying base ISO (%s, r = %.3f .. %.3f mm) -> %s" % (
+                udf.format_size(hybrid["data_bytes"]), hybrid["data_r_in_mm"], hybrid["data_r_out_mm"], a.out))
+            udf.write_base_iso(a.out, hybrid)
+    print("generating %d artwork clusters starting at cluster %d (%.2f GiB, radius %.3f .. %.3f mm) -> %s" % (
+        clusters, first_cluster, clusters * 65536 / 2 ** 30,
+        float(sp.radius_of_cluster(off + first_cluster)),
+        float(sp.radius_of_cluster(off + first_cluster + clusters)), a.out))
     if a.gpu:
         st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup,
                                  bis_suffix=a.gpu_bis_suffix or a.bis_suffix)
     else:
         st = runner.generate(job, bis_suffix=a.bis_suffix)
+    if hybrid is not None and hybrid["mode"] == "udf":
+        u = udf.verify_udf_image(a.out)
+        print("UDF 2.01 verified: label=%r, %d file(s), %d dir(s), %s (AVDP@256 + backup AVDP@%d OK)" % (
+            u["volume_label"], u["file_count"], u["dir_count"], udf.format_size(u["data_bytes"]),
+            u["total_sectors"] - 1))
     print(json.dumps(st, indent=1))
-    json.dump(st, open(a.out + ".gen.json", "w"), indent=1)
+    with open(a.out + ".gen.json", "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1)
 
 
 def _card_finish(a, info):
@@ -449,8 +528,10 @@ def cmd_twist(a):
 
 
 def cmd_verify(a):
-    job = json.load(open(a.job))
-    meta = json.load(open(job["out"] + ".meta.json"))
+    with open(a.job, encoding="utf-8") as f:
+        job = json.load(f)
+    with open(job["out"] + ".meta.json", encoding="utf-8") as f:
+        meta = json.load(f)
     cal = meta["calibration"]
     mixer = art.mixer_from_calibration(cal, meta["light"])
     m = job["map"]
@@ -458,7 +539,8 @@ def cmd_verify(a):
     # radial preview cells = whole colour-stripe periods, aligned with the stripes
     stripe_um = job.get("stripe_tracks", 0) * g["track_pitch_um"]
     cell_um = stripe_um * max(1, round(a.cell_um / stripe_um)) if stripe_um > 0 else a.cell_um
-    written_r = art.radius_of_cluster(g, job["clusters"] + (job["lba0_psn"] - DATA_ZONE_FIRST_PSN) // 32)
+    first_c = job.get("first_cluster", 0)
+    written_r = art.radius_of_cluster(g, first_c + job["clusters"] + (job["lba0_psn"] - DATA_ZONE_FIRST_PSN) // 32)
     r_in = g["r0_mm"]
     nr = max(1, int((min(m["r_out_mm"], written_r) - r_in) * 1000 / cell_um))     # a job thinner than one preview cell
     r_out = r_in + nr * cell_um / 1000
@@ -480,6 +562,14 @@ def cmd_verify(a):
     art.save_png(job["out"] + ".target.png", art.polar_to_cartesian(tgt, m["r_in_mm"], m["r_out_mm"], size, a.view_mm))
     os.unlink(acc_path)
     # ---- report ----
+    if meta.get("hybrid", {}).get("mode") == "udf":
+        u = udf.verify_udf_image(job["out"])
+        st["udf"] = dict(volume_label=u["volume_label"], file_count=u["file_count"],
+                         dir_count=u["dir_count"], data_bytes=u["data_bytes"],
+                         total_sectors=u["total_sectors"])
+        print("== UDF 2.01 filesystem verified : label=%r, %d file(s), %d dir(s), %s (AVDP@256 + backup AVDP@%d OK) ==" % (
+            u["volume_label"], u["file_count"], u["dir_count"], udf.format_size(u["data_bytes"]),
+            u["total_sectors"] - 1))
     print("== verification of %s : user data -> EDC/scramble/LDC/BIS -> 17PP with greedy DC control ==" % job["out"])
     print("clusters %d, hand-over chain breaks %d, RDS range %d..%d" % (st["clusters"], st["chain_breaks"], st["rds_min"], st["rds_max"]))
     print("pattern   frames      coherent amplitude   /(2/pi)   vs binary bound   incl. parity+linking")
@@ -551,7 +641,8 @@ def cmd_verify(a):
             st["err_vs_target"] = float(e2.mean())
     print("preview: %s.preview.png   target: %s.target.png" % (job["out"], job["out"]))
     st["preview"] = job["out"] + ".preview.png"
-    json.dump(st, open(job["out"] + ".verify.json", "w"), indent=1)
+    with open(job["out"] + ".verify.json", "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1)
 
 
 def add_artwork_args(p):
@@ -580,6 +671,17 @@ def add_artwork_args(p):
                             "n tracks (experimental, only useful with --radial aligned)")
     p_adv.add_argument("--gate-um", type=float, default=0.0,
                        help="> 0: make brightness by switching blocks of this arc length to the dark pattern (keeps colour stripes wide)")
+    hyb = p.add_argument_group("hybrid data + artwork (reserve a ring for real files)")
+    hyb.add_argument("--data", action="append", default=None, metavar="PATH",
+                     help="file or directory to pack into a readable UDF 2.01 filesystem on the disc "
+                          "(repeatable; a single directory's contents become the disc root)")
+    hyb.add_argument("--base-iso", default=None, metavar="ISO",
+                     help="existing ISO/UDF image to place at LBA 0 and fill the remaining outer ring with artwork")
+    hyb.add_argument("--data-ring", choices=["inner", "outer"], default="inner",
+                     help="where to place user files: inner (default, artwork on larger outer ring) "
+                          "or outer (artwork on inner/middle disc, user files on outer border)")
+    hyb.add_argument("--volume-label", default="RAYINK",
+                     help="UDF volume label when using --data (default: RAYINK)")
 
 
 def main(argv=None):

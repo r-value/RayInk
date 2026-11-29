@@ -112,7 +112,36 @@ rayink generate --image pic.png --out out/art.img \
 
 请将 `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` 替换为你第 2 步实际校准出的参数（例如某个特定已标定批次的 `24.6025323062103,58.246001370414724,12219392`）。
 
-### 4. 验收与裸写刻盘
+### 4. 混合数据 + 图案光盘（可选）
+
+你可以在光盘上预留一个同心环带用来存放普通可读文件（视频、照片、压缩包或 `BDMV/` 目录），并用衍射图案填满盘面其余区域。RayInk 内置零外部依赖的 **UDF 2.01** 镜像构建器（支持 Unicode 文件名与 > 4 GiB 文件，Windows、macOS 和 Linux 均可直接读取），也支持在现有 `--base-iso` 的外圈空白区域续写衍射图案：
+
+```bash
+# 生成前预览保留数据环带与图案环带的位置
+rayink preview --image pic.png --data ./my_videos --out out/preview.png \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring inner --volume-label MY_DISC
+
+# 生成混合 UDF 2.01 镜像（数据位于内圈，图案位于外圈）
+rayink generate --image pic.png --data ./my_videos --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring inner --volume-label MY_DISC
+
+# 或将用户文件放在最外圈边界，让衍射图案填满内/中圈
+rayink generate --image pic.png --data ./my_videos --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --data-ring outer --volume-label MY_DISC
+
+# 或在已有 ISO/UDF 镜像未使用的外圈空间填充衍射图案
+rayink generate --image pic.png --base-iso existing.iso --out out/hybrid.iso \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
+```
+
+可多次传入 `--data` 以包含多个文件或目录。`rayink verify --job out/hybrid.iso.job.json` 会校验蓝光衍射图案，并（对 `--data` 镜像）校验 UDF 2.01 文件系统结构。
+
+> **警告 — 以 `--media bd-r` 生成的 `hybrid.iso` 仍须无备用区裸写：** 尽管 `--data` / `--base-iso` 生成的是可直接挂载的 `.iso`，但只要使用 `--media bd-r` 生成，刻录时就**仍须以无备用区模式从 LBA 0 裸写**（`LBA 0 = PSN 0x100000`，例如使用 `cdrskin` / `xorrecord`，切勿使用图形 ISO 刻录工具或 `growisofs` 的默认模式）。若刻录工具默认划出备用区，UDF 文件仍可正常读取，但所有衍射图案簇都会因 PSN 偏移而退化为随机噪声。
+
+### 5. 验收与裸写刻盘
 
 ```bash
 # 独立模拟刻录并输出预览图 out/art.img.preview.png
@@ -122,7 +151,7 @@ rayink verify --job out/art.img.job.json
 rayink verify --job out/art.img.job.json --gpu
 ```
 
-刻录时请将 `out/art.img` **从 LBA 0 裸写**（不要套文件系统），并确保光盘的 `LBA 0 ↔ PSN` 映射与生成时的 `--media` 一致。首次实盘刻录前请阅读 [`docs/burning-guide.md`](docs/burning-guide.md)。
+刻录时，无论是纯图案 `.img`（纯用户数据，无文件系统）还是混合 `.iso`（从 LBA 0 起的内置 UDF 2.01 / ISO 文件系统），都必须**从 LBA 0 裸写**，并确保光盘的 `LBA 0 ↔ PSN` 映射与生成时的 `--media` 一致（`--media bd-r` 务必保持盘片未格式化且无备用区）。首次实盘刻录前请阅读 [`docs/burning-guide.md`](docs/burning-guide.md)。
 
 ---
 
