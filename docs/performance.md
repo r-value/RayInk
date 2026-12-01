@@ -13,7 +13,8 @@ Measured on a 16-thread AMD Zen 3 workstation (`--threads 16`) with an NVIDIA RT
 | **Full-disc generation (CPU baseline)** (`rayink generate`) | 381,856 (25.0 GB) | **53.5 min** (3210 s) | **119.2 clusters/s** | ~350 MB |
 | **2,048-cluster artwork generation (CPU, 16T lossless)** | 2,048 | **18.4 s** *(was 19.7 s)* | **111.3 clusters/s** *(was 104.0)* | ~350 MB |
 | **2,048-cluster artwork generation (CPU + BIS suffix)** (`--bis-suffix`) | 2,048 | **11.42 s** *(incl. cold warmup)* | **179.5 clusters/s** (**~245 c/s** steady-state, **~2.4×**) | ~450 MB |
-| **8,192-cluster artwork generation (CPU fast mode)** (`--fast`, 16T Ryzen 7 5700X) | 8,192 | **5.22 s** *(incl. cold warmup & 537 MB write)* | **1,569.6 clusters/s** mean (**~4.05 min** / 25 GB, **~15×**) | ~500–600 MB |
+| **Full-disc generation (CPU fast mode, BD-R)** (`rayink generate --media bd-r --fast`, 16T Ryzen 7 5700X) | 381,856 (25.0 GB) | **2.69 min** *(161.1 s e2e; 148.8 s core)* | **2,566 clusters/s** core *(~2,600 c/s steady, **~21.5×**)* | ~500–600 MB |
+| **Full-disc generation (CPU fast mode, BD-RE 20 µm)** (`--media bd-re --color-blocks 4 --cell-um 20 --fast`, 16T Ryzen 7 5700X) | 369,568 (22.56 GiB) | **2.79 min** *(167.6 s e2e; 158.0 s core)* | **2,339 clusters/s** core (**~19.6×**) | ~500–600 MB |
 | **2,048-cluster artwork generation (CUDA)** (`--gpu`) | 2,048 | **8.22 s** pipeline (+2.74 s warmup) | **249.3 clusters/s** (**~366 c/s** steady-state, **~3.5×**) | ~2.7 GB VRAM |
 | **2,048-cluster artwork generation (CUDA + BIS suffix)** (`--gpu --gpu-bis-suffix`) | 2,048 | **6.18 s** pipeline (+2.67 s warmup, +0.35 s suffix) | **331.5 clusters/s** (**~517 c/s** steady-state, **~5.0×**) | ~2.8 GB VRAM |
 | **Full-disc verification (CPU)** (`rayink verify`) | 369,568 (22.56 GiB) | **18.1 min** (1084 s) | **341 clusters/s** | ~250 MB |
@@ -37,7 +38,7 @@ The Rust solver (`core/src/block.rs`, `core/src/plan.rs`, `core/src/gen.rs`) ach
 
 ### CPU Fast Mode (`rayink generate --fast`) & Measured Trade-Offs
 
-For fast full-disc generation on CPU without requiring a CUDA GPU, `rayink generate --fast` (or `rayink-core gen <job.json> --fast`) applies an opt-in preset that trades a tiny, bounded amount of diffraction efficiency for a **~15×** end-to-end speedup (**~4.05 min** extrapolated for a full 25 GB disc on an 8C/16T Ryzen 7 5700X):
+For fast full-disc generation on CPU without requiring a CUDA GPU, `rayink generate --fast` (or `rayink-core gen <job.json> --fast`) applies an opt-in preset that trades a tiny, bounded amount of diffraction efficiency for a **~20×–22×** full-disc speedup on an 8C/16T Ryzen 7 5700X: **2.69 min (161.1 s e2e / 148.8 s core)** for a 25.0 GB BD-R (`color_blocks = 0`, **2,566 c/s**) and **2.79 min (167.6 s e2e / 158.0 s core)** for a 22.56 GiB BD-RE at 20 µm cell pitch (`--color-blocks 4 --cell-um 20`, **2,339 c/s**), including cold palette calibration, PNG decode, and full-disc write—both independently verified across the entire disc via `rayink verify --gpu` with `0` chain breaks and `0/16` drive-variant bit diffs.
 
 - **What `--fast` enables**:
   - **Inter-block DP narrowing & exact in-block trellis**: `keep = 4`, `tkeep = 4`, `beam = 3.0`, `beam_in = 0.0` (exact 69-cb trellis inside memoized blocks eliminates the boundary drive-variant regressions seen when combining narrow `keep` with `beam_in = 5.0`).
@@ -46,7 +47,7 @@ For fast full-disc generation on CPU without requiring a CUDA GPU, `rayink gener
   - **2..4-block super-block memoization (`super_block = true`)**: Collapses BIS-free contiguous 2–4 block spans into a single lookup, reducing DP steps per frame from 28 to 12.
   - **Parallel finishing (`finish_mode = parallel`, `batch_clusters = 1024`)**: Runs tail modulation and bridge application across all CPU threads (`96.7%` speculative chain hit rate).
 
-Measured on 8,192 real 4-color artwork clusters (`color_blocks = 4`, `first_cluster = 120000`, 16 threads, verified with `rayink-core verify --variants-every 32`) against the lossless CPU baseline (`keep = 24, tkeep = 12, beam = 6.0, beam_in = 5.0`):
+Controlled ablation on 8,192-cluster cold-start slices (`color_blocks = 4`, `first_cluster = 120000`, 16 threads, verified with `rayink-core verify --variants-every 32`) against the lossless CPU baseline (`keep = 24, tkeep = 12, beam = 6.0, beam_in = 5.0`); full-disc runs amortize cold cache warmup further to reach the **2.69–2.79 min** end-to-end times above:
 
 | Metric | Lossless Baseline (`A0`) | `--fast` Default (`block_phi_bins=8`) | `--fast` 16-bin (`block_phi_bins=16`) | `--fast` Continuous Fallback (`bis_phi_bins=16`) |
 |---|---:|---:|---:|---:|

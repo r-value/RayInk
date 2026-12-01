@@ -40,7 +40,7 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 - **DC-Locked & Drive-Robust**: Locks the drive's greedy DC control bits (`--gm 3`), achieving ~94.8% of the ideal binary grating bound (`2/π`) while remaining bit-identical across all 8 block-end greedy DC drive variants (and within `~10⁻⁶` across all 16 variants including peak/sum-of-squares).
 - **Speckle-Suppressed Phase Diversity**: Tangential phase diversity (`--radial free --block-jitter 1 --block-group 4`, verified on real BD-RE burns) produces fine isotropic grain under point-like light sources without requiring track-to-track phase alignment or knowing the drive's exact DC algorithm.
 - **Fast Rust Solver + Optional CUDA Acceleration**:
-  - Full 25 GB disc generation (381,856 clusters): **~45–53 min** lossless on 16 CPU threads (~350 MB RAM, **~2.7×** steady-state with `--bis-suffix`), **~4.05 min (~15×)** in CPU `--fast` mode (**-0.18%** weighted diffraction efficiency loss, **99.83%** sRGB gamut coverage, `Δxy ≤ 0.0022`, `W:K` `31.5:1 → 29.8:1`, **0/16** drive-variant bit diffs; see [`docs/performance.md`](docs/performance.md#cpu-fast-mode-rayink-generate---fast--measured-trade-offs)), and **~3.1×–4.7× faster** steady-state with optional CUDA generation (`--gpu`, optionally adding `--gpu-bis-suffix`).
+  - Full 25 GB disc generation (381,856 clusters): **~45–53 min** lossless on 16 CPU threads (~350 MB RAM, **~2.7×** steady-state with `--bis-suffix`), **~2.7–2.8 min (~20×–22×)** end-to-end in CPU `--fast` mode (measured **2.69 min** for 25.0 GB BD-R / **2.79 min** for 22.56 GiB BD-RE at `--color-blocks 4`, **-0.18%** weighted diffraction efficiency loss, **99.83%** sRGB gamut coverage, `Δxy ≤ 0.0022`, `W:K` `31.5:1 → 29.8:1`, **0/16** drive-variant bit diffs; see [`docs/performance.md`](docs/performance.md#cpu-fast-mode-rayink-generate---fast--measured-trade-offs)), and **~3.1×–4.7× faster** steady-state with optional CUDA generation (`--gpu`, optionally adding `--gpu-bis-suffix`).
   - Independent full-disc burn verifier (reads only the final user-data image): **~18.1 min** on CPU, or **~4.2 min (4.3×)** with optional CUDA acceleration.
 - **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card`), optional residual twist fine-tuning (`rayink twist`) on top of [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, and RAW color-calibration charts (`rayink calchart` + `tools/fit_profile.py`).
 
@@ -105,7 +105,7 @@ rayink generate --image pic.png --out out/art.img \
     --media bd-r \
     --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 
-# Fast CPU mode (~4 min for 25 GB on 16 threads, -0.18% weighted efficiency / -0.52% worst R620, 0/16 variant diffs)
+# Fast CPU mode (~2.7–2.8 min full-disc e2e on 16 threads, -0.18% weighted efficiency / -0.52% worst R620, 0/16 variant diffs)
 rayink generate --image pic.png --out out/art.img \
     --media bd-r \
     --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --fast
