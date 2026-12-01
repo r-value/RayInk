@@ -41,8 +41,13 @@ def _run(cmd, job, extra=(), quiet=False):
     return json.loads(p.stdout)
 
 
-def generate(job, bis_suffix=False, quiet=False):
-    return _run("gen", job, ["--bis-suffix"] if bis_suffix else (), quiet=quiet)
+def generate(job, bis_suffix=False, fast=False, quiet=False):
+    extra = []
+    if bis_suffix:
+        extra.append("--bis-suffix")
+    if fast:
+        extra.append("--fast")
+    return _run("gen", job, extra, quiet=quiet)
 
 
 def generate_gpu(job, dll=None, batch=0, warmup=0, bis_suffix=False, quiet=False):

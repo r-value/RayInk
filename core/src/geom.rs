@@ -215,6 +215,10 @@ pub struct PhaseModel {
     pub block_jitter: f64,
     #[serde(default)]
     pub block_group: u32,
+    /// If > 0, snap each `block_group` start phase to `block_phi_bins` discrete grid points
+    /// in [0, 1) while preserving exact linear phase advance within the group.
+    #[serde(default)]
+    pub block_phi_bins: u32,
     #[serde(default)]
     pub seed: u64,
 }
@@ -281,6 +285,36 @@ pub fn block_offsets(pm: &PhaseModel, pat: &Pattern, x0: f64) -> [f32; DC_PER_FR
         }
     }
     off
+}
+
+/// Exact per-block starting phases (cycles) for a uniform-pattern frame starting at `x0`.
+/// When `pm.block_phi_bins > 0` and phase diversity is active for `pat`, each `block_group`
+/// snaps its starting block phase to one of `block_phi_bins` uniform grid points while
+/// preserving exact linear advance `dp * 69` across blocks inside the group.
+pub fn frame_block_phases(pm: &PhaseModel, pat: &Pattern, x0: f64, p0: f64, dp: f64) -> [f64; DC_PER_FRAME] {
+    let mut phb = [0.0f64; DC_PER_FRAME];
+    if pm.block_phi_bins > 0 && pm.block_jitter > 0.0 && !pat.plain {
+        let group = pm.block_group.max(1) as usize;
+        let key = (x0 as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ pm.seed.wrapping_mul(0xC2B2AE3D27D4EB4F);
+        let nbins = pm.block_phi_bins as u64;
+        let mut j0 = 0usize;
+        while j0 < DC_PER_FRAME {
+            let j1 = (j0 + group).min(DC_PER_FRAME);
+            let g = (j0 / group) as u64;
+            let bin = hash64(key ^ (g + 1).wrapping_mul(0xFF51AFD7ED558CCD)) % nbins;
+            let base = bin as f64 / nbins as f64;
+            for j in j0..j1 {
+                phb[j] = base + dp * ((j - j0) * BLOCK_CBS) as f64;
+            }
+            j0 = j1;
+        }
+    } else {
+        let boff = block_offsets(pm, pat, x0);
+        for j in 0..DC_PER_FRAME {
+            phb[j] = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
+        }
+    }
+    phb
 }
 
 /// Spatial layout of a mixture map.

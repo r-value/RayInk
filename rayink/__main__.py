@@ -96,6 +96,8 @@ def phase_model(a):
             ph[k] = getattr(a, k)
     if a.block_jitter and a.block_group > 1:
         ph["block_group"] = a.block_group
+    if getattr(a, "fast", False) and a.block_jitter > 0 and a.radial == "free":
+        ph["block_phi_bins"] = 8
     return ph
 
 
@@ -103,7 +105,11 @@ def setup(a):
     geo, lba0, user = disc_setup(a)
     wl = tuple(float(x) for x in a.wavelengths.split(","))
     palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
-    lock = dict(g_m=a.gm, beam_in=5.0)
+    if getattr(a, "fast", False):
+        snapped = bool(a.block_jitter > 0 and a.radial == "free")
+        lock = art.fast_lock(g_m=a.gm, snapped=snapped)
+    else:
+        lock = dict(g_m=a.gm, beam_in=5.0)
     strategy = dict(criterion=a.criterion, placeholder=a.placeholder, tie=a.tie)
     # the colours are a property of the patterns and the phase model, not of where the disc starts
     cal_geo = dict(r0_mm=DATA_ZONE_R0_MM, track_pitch_um=TRACK_PITCH_NM / 1000, cb_nm=a.cb, theta0_turns=0.0)
@@ -283,7 +289,11 @@ def cmd_preview(a):
 
 
 def cmd_generate(a):
+    if a.fast and a.gpu:
+        raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
     geo, palette, lock, strategy, cal, mixer = setup(a)
+    finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
+    batch_clusters = 1024 if (a.fast and a.batch_clusters == 0) else a.batch_clusters
     _g, lba0, user = disc_setup(a)
     sp = geometry.Spiral(geo)
     off = geometry.zone_offset(lba0)
@@ -308,7 +318,7 @@ def cmd_generate(a):
             stripe_tracks=a.stripe_tracks, lock=lock, strategy=strategy, link=a.link,
             threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
             color_blocks=a.color_blocks, dither_cells=dither_cells,
-            finish_mode=a.finish_mode, finish_chain=a.finish_chain, batch_clusters=a.batch_clusters,
+            finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
         )
         # lightweight polar target for `verify` comparison previews
         nr_t = min(max(int(np.ceil((r_out - r_in) / 0.1)), 64), 1024)
@@ -357,7 +367,7 @@ def cmd_generate(a):
         job = art.make_job(a.out, srgb, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
                            strategy=strategy, link=a.link, threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
                            color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
-                           finish_mode=a.finish_mode, finish_chain=a.finish_chain, batch_clusters=a.batch_clusters)
+                           finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters)
     meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um)
     json.dump(meta, open(a.out + ".meta.json", "w"), indent=1)
     np.save(a.out + ".target.npy", srgb.astype(np.float32))
@@ -608,6 +618,8 @@ def main(argv=None):
     g = sub.add_parser("generate", help="image or test card -> user data image")
     add_common(g)
     add_artwork_args(g)
+    g.add_argument("--fast", action="store_true",
+                   help="CPU fast mode (~15x faster, ~4 min/25 GB on 16 threads, -0.18%% weighted diffraction efficiency, 0/16 variant diffs)")
     g.add_argument("--bis-suffix", action="store_true",
                    help="enable opt-in split-layer suffix memo for fixed-BIS blocks (CPU or GPU)")
     g.add_argument("--gpu", action="store_true", help="use CUDA generator (gpugen + %s)" % default_gpugen_lib)

@@ -2,6 +2,7 @@
 
 use crate::consts::*;
 use crate::trellis::CODES;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChanState {
@@ -456,25 +457,222 @@ fn encode_word_id(b: &[u8; FRAME_IN_BITS], i: usize, prev: u8) -> (usize, usize,
     (3, 2, true)
 }
 
+struct EncLut12 {
+    lut: [[u8; 4096]; 2],
+}
+
+fn enc_lut12() -> &'static EncLut12 {
+    static LUT: OnceLock<EncLut12> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [[0u8; 4096]; 2];
+        let mut buf = [0u8; FRAME_IN_BITS];
+        for prev in 0..2u8 {
+            for pat in 0..4096usize {
+                for k in 0..12 {
+                    buf[k] = ((pat >> k) & 1) as u8;
+                }
+                let (cid, used, term) = encode_word_id(&buf, 0, prev);
+                debug_assert!(!term);
+                lut[prev as usize][pat] = ((cid as u8) << 4) | (used as u8);
+            }
+        }
+        EncLut12 { lut }
+    })
+}
+
 #[inline(always)]
-fn fill_frame_bits(row: &[u8], out: &mut [u8; FRAME_IN_BITS]) {
+fn encode_word_words(w: &[u64; 21], i: usize, prev: u8, lut: &EncLut12) -> (usize, usize, bool) {
+    let wi = i >> 6;
+    let sh = i & 63;
+    let chunk = (((w[wi] as u128) | ((w[wi + 1] as u128) << 64)) >> sh) as u32;
+    let r = FRAME_IN_BITS - i;
+    if r >= 12 {
+        let v = unsafe { *lut.lut.get_unchecked(prev as usize).get_unchecked((chunk & 0xFFF) as usize) };
+        return ((v >> 4) as usize, (v & 0xF) as usize, false);
+    }
+    let b0 = (chunk & 1) as u8;
+    let b1 = ((chunk >> 1) & 1) as u8;
+    if b0 == 0 && b1 == 1 {
+        return (0, 2, false);
+    }
+    if b0 == 1 && b1 == 0 {
+        return (1, 2, false);
+    }
+    if b0 == 1 {
+        if r >= 6 && (chunk & 0x3F) == 0b111011 {
+            // next_starts_010 at bit 6
+            let nr = r - 6;
+            let nc = chunk >> 6;
+            let s010 = if nr == 0 {
+                false
+            } else if (nc & 1) == 1 {
+                false
+            } else if (nc & 2) != 0 {
+                true
+            } else if nr < 4 {
+                false
+            } else if (nc & 4) != 0 {
+                true
+            } else if (nc & 8) != 0 {
+                false
+            } else if nr < 6 {
+                true
+            } else {
+                (nc & 16) == 0
+            };
+            if s010 {
+                return (13, 6, false);
+            }
+        }
+        return (2 + prev as usize, 2, false);
+    }
+    if r >= 4 {
+        let b2 = ((chunk >> 2) & 1) as u8;
+        let b3 = ((chunk >> 3) & 1) as u8;
+        if b2 == 1 || b3 == 1 {
+            let cid = match (b2, b3) {
+                (0, 1) => 4,
+                (1, 0) => 5,
+                _ => 6,
+            };
+            return (cid, 4, false);
+        }
+        if r >= 6 {
+            let b4 = ((chunk >> 4) & 1) as u8;
+            let b5 = ((chunk >> 5) & 1) as u8;
+            if r >= 8 && b5 == 0 && ((chunk >> 6) & 3) == 0 {
+                return (if b4 == 0 { 11 } else { 12 }, 8, false);
+            }
+            let cid = 7 + ((b4 as usize) << 1) + (b5 as usize);
+            return (cid, 6, false);
+        }
+        return (6, 4, true);
+    }
+    (3, 2, true)
+}
+
+#[inline(always)]
+fn fill_frame_words(row: &[u8], out: &mut [u64; 21]) {
     out.fill(0);
-    for d in 0..FRAME_DATA_BITS {
-        out[stream_of_data(d)] = (row[d >> 3] >> (7 - (d & 7))) & 1;
+    for d_byte in 0..FRAME_BYTES {
+        let b = row[d_byte];
+        if b != 0 {
+            let base = d_byte * 8;
+            for k in 0..8 {
+                if (b >> (7 - k)) & 1 != 0 {
+                    let p = stream_of_data(base + k);
+                    out[p >> 6] |= 1u64 << (p & 63);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn set_word_bit(w: &mut [u64; 21], pos: usize, v: u8) {
+    let idx = pos >> 6;
+    let mask = 1u64 << (pos & 63);
+    if v != 0 {
+        w[idx] |= mask;
+    } else {
+        w[idx] &= !mask;
     }
 }
 
 #[inline]
+fn simulate_score_end(
+    cur_words: &[u64; 21],
+    next_words: Option<&[u64; 21]>,
+    link: &[u8],
+    f_cur: usize,
+    i_start: usize,
+    st: &ChanState,
+    limit: usize,
+    lut: &EncLut12,
+) -> i64 {
+    let mut level = st.level as i32;
+    let mut rds = st.rds;
+    let mut prev = st.prev;
+    let mut term = st.term;
+    let mut si = 0usize;
+    let mut i = i_start;
+    let mut at_start = false;
+    let mut tlen = 0usize;
+
+    while tlen < limit {
+        if si == 1 && next_words.is_none() || si >= 2 {
+            let take = (limit - tlen).min(link.len());
+            for &c in &link[..take] {
+                if c != 0 {
+                    level = -level;
+                }
+                rds += level;
+            }
+            break;
+        }
+        let b = if si == 0 { cur_words } else { next_words.unwrap() };
+        if at_start {
+            let s = sync_bits(f_cur + si, term);
+            term = false;
+            let take = (limit - tlen).min(SYNC_CBS);
+            for &c in &s[..take] {
+                if c != 0 {
+                    level = -level;
+                }
+                rds += level;
+            }
+            tlen += take;
+            prev = s[SYNC_CBS - 1];
+            i = 0;
+            at_start = false;
+            continue;
+        }
+        if i >= FRAME_IN_BITS {
+            si += 1;
+            at_start = true;
+            continue;
+        }
+        let (cid, used, t) = encode_word_words(b, i, prev, lut);
+        let code = unsafe { CODES.get_unchecked(cid) };
+        if tlen + code.len <= limit {
+            rds += level * code.end;
+            if code.flip {
+                level = -level;
+            }
+            tlen += code.len;
+        } else {
+            let take = limit - tlen;
+            for &c in &code.c[..take] {
+                if c != 0 {
+                    level = -level;
+                }
+                rds += level;
+            }
+            break;
+        }
+        prev = code.last;
+        term = t;
+        i += used;
+    }
+
+    rds.abs() as i64
+}
+
+#[inline]
 fn simulate_score_fast(
-    cur_bits: &[u8; FRAME_IN_BITS],
-    next_bits: Option<&[u8; FRAME_IN_BITS]>,
+    cur_words: &[u64; 21],
+    next_words: Option<&[u64; 21]>,
     link: &[u8],
     f_cur: usize,
     i_start: usize,
     st: &ChanState,
     limit: usize,
     crit: u32,
+    lut: &EncLut12,
 ) -> i64 {
+    if crit == 0 {
+        return simulate_score_end(cur_words, next_words, link, f_cur, i_start, st, limit, lut);
+    }
     let mut level = st.level as i32;
     let mut rds = st.rds;
     let mut prev = st.prev;
@@ -526,7 +724,7 @@ fn simulate_score_fast(
     }
 
     while tlen < limit {
-        if si == 1 && next_bits.is_none() {
+        if si == 1 && next_words.is_none() {
             let take = (limit - tlen).min(link.len());
             for &c in &link[..take] {
                 step_cb!(c);
@@ -540,7 +738,7 @@ fn simulate_score_fast(
             }
             break;
         }
-        let b = if si == 0 { cur_bits } else { next_bits.unwrap() };
+        let b = if si == 0 { cur_words } else { next_words.unwrap() };
         if at_start {
             let s = sync_bits(f_cur + si, term);
             term = false;
@@ -560,7 +758,7 @@ fn simulate_score_fast(
             at_start = true;
             continue;
         }
-        let (cid, used, t) = encode_word_id(b, i, prev);
+        let (cid, used, t) = encode_word_words(b, i, prev, lut);
         let code = &CODES[cid];
         if crit == 0 && tlen + code.len < limit {
             rds += level * code.end;
@@ -613,15 +811,16 @@ pub fn modulate_tail_fast(
         Criterion::Peak => 2,
         Criterion::SumSq => 3,
     };
+    let lut = enc_lut12();
 
-    let mut buf_a = [0u8; FRAME_IN_BITS];
-    let mut buf_b = [0u8; FRAME_IN_BITS];
-    fill_frame_bits(&rows_tail[0..FRAME_BYTES], &mut buf_a);
+    let mut buf_a = [0u64; 21];
+    let mut buf_b = [0u64; 21];
+    fill_frame_words(&rows_tail[0..FRAME_BYTES], &mut buf_a);
     let mut dc0_mask = 0u32;
 
     for si in 0..tail_frames {
         if si + 1 < tail_frames {
-            fill_frame_bits(&rows_tail[(si + 1) * FRAME_BYTES..(si + 2) * FRAME_BYTES], &mut buf_b);
+            fill_frame_words(&rows_tail[(si + 1) * FRAME_BYTES..(si + 2) * FRAME_BYTES], &mut buf_b);
         }
         let f_no = f_start + si;
         let s = sync_bits(f_no, st.term);
@@ -644,18 +843,18 @@ pub fn modulate_tail_fast(
                 if j + 1 < DC_PER_FRAME {
                     let nq = q + 46;
                     limit = (nq + 1) * 3 / 2 - i * 3 / 2;
-                    buf_a[nq] = strat.placeholder;
+                    set_word_bit(&mut buf_a, nq, strat.placeholder);
                 } else {
                     limit = (FRAME_IN_BITS - i) * 3 / 2 + BLOCK_CBS;
                     if si + 1 < tail_frames {
-                        buf_b[dc_pos(0)] = strat.placeholder;
+                        set_word_bit(&mut buf_b, dc_pos(0), strat.placeholder);
                     }
                 }
                 let next_opt = if si + 1 < tail_frames { Some(&buf_b) } else { None };
                 let mut sc = [0i64; 2];
                 for v in 0..2u8 {
-                    buf_a[q] = v;
-                    sc[v as usize] = simulate_score_fast(&buf_a, next_opt, &link.raw, f_no, i, st, limit, crit);
+                    set_word_bit(&mut buf_a, q, v);
+                    sc[v as usize] = simulate_score_fast(&buf_a, next_opt, &link.raw, f_no, i, st, limit, crit, lut);
                 }
                 let v = if sc[0] == sc[1] {
                     strat.tie
@@ -664,13 +863,13 @@ pub fn modulate_tail_fast(
                 } else {
                     1
                 };
-                buf_a[q] = v;
+                set_word_bit(&mut buf_a, q, v);
                 if si == 0 && j < DC_PER_FRAME - 1 {
                     dc0_mask |= (v as u32) << j;
                 }
                 decided += 1;
             }
-            let (cid, used, t) = encode_word_id(&buf_a, i, st.prev);
+            let (cid, used, t) = encode_word_words(&buf_a, i, st.prev, lut);
             let code = &CODES[cid];
             st.rds += (st.level as i32) * code.end;
             if code.flip {
@@ -747,4 +946,43 @@ pub fn initial_state() -> ChanState {
         st.term = false;
         st
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modulate_tail_fast_matches_modulate() {
+        let link = LinkSummary::new(linking());
+        let mut rows_tail = vec![0u8; 66 * FRAME_BYTES];
+        for (i, b) in rows_tail.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        for code in 0..16u32 {
+            let strat = Strategy::from_code(code);
+            let st0 = ChanState { level: -1, rds: 3, prev: 1, term: false };
+            let mut st_fast = st0;
+            let dc0_fast = modulate_tail_fast(&rows_tail, 430, &mut st_fast, &strat, &link);
+
+            let mut segs: Vec<Seg> = (430..FRAMES)
+                .map(|f| {
+                    let o = (f - 430) * FRAME_BYTES;
+                    Seg::Frame { bits: frame_bits(&rows_tail[o..o + FRAME_BYTES]), no: f }
+                })
+                .collect();
+            segs.push(Seg::Raw(link.raw.clone()));
+            let mut st_ref = st0;
+            let mut out = ModOut::new();
+            let n = segs.len();
+            modulate(&mut segs, n, &mut st_ref, &strat, None, &mut out);
+
+            let mut dc0_ref = 0u32;
+            for j in 0..DC_PER_FRAME - 1 {
+                dc0_ref |= (out.dc[0][j] as u32) << j;
+            }
+            assert_eq!(st_fast, st_ref, "state mismatch for strategy {}", code);
+            assert_eq!(dc0_fast, dc0_ref, "dc0 mismatch for strategy {}", code);
+        }
+    }
 }

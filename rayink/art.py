@@ -18,6 +18,21 @@ def default_lock():
     return dict(g_m=3, beam_in=5.0)
 
 
+def fast_lock(g_m=3, snapped=True):
+    """Recommended CPU fast-mode lock preset (~15x faster, ~4 min/25 GB on 16T,
+    -0.18% weighted diffraction efficiency, 0/16 variant diffs)."""
+    return dict(
+        g_m=g_m,
+        keep=4,
+        tkeep=4,
+        beam=3.0,
+        beam_in=0.0,
+        bis_suffix=True,
+        bis_phi_bins=128 if snapped else 16,
+        super_block=True,
+    )
+
+
 def patterns_for(K, wavelengths=DEFAULT_WAVELENGTHS, dark_period=DEFAULT_DARK_PERIOD, cb_nm=CHANNEL_BIT_NM):
     names = ("R", "G", "B")
     pal = [dict(name="%s%d" % (n, round(w)), period_cb=w / (K * cb_nm)) for n, w in zip(names, wavelengths)]

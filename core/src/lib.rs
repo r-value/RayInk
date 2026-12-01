@@ -189,6 +189,8 @@ pub unsafe extern "C" fn ri_plan_frames(
         penalty: flv[1],
         beam_in: flv[2],
         bis_suffix: false,
+        bis_phi_bins: 0,
+        super_block: false,
     };
     let jobs: Vec<plan::FrameJob> = (0..n)
         .map(|i| {

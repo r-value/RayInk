@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{OnceLock, RwLock};
 
 fn d_gm() -> i32 {
     3
@@ -79,6 +80,12 @@ pub struct LockSpec {
     /// opt-in split-layer suffix memo for fixed-BIS blocks
     #[serde(default)]
     pub bis_suffix: bool,
+    /// opt-in coarse phase memoization for non-zero BIS blocks (0 = disabled)
+    #[serde(default)]
+    pub bis_phi_bins: u32,
+    /// opt-in 2..4-block super-block memoization for BIS-free spans
+    #[serde(default)]
+    pub super_block: bool,
 }
 
 impl Default for LockSpec {
@@ -103,6 +110,8 @@ impl LockSpec {
             tkeep: self.tkeep,
             beam_in: self.beam_in,
             bis_suffix: self.bis_suffix,
+            bis_phi_bins: self.bis_phi_bins,
+            super_block: self.super_block,
         }
     }
     /// Boundary state every cluster reaches after the bridge blocks of its first frame:
@@ -331,11 +340,12 @@ impl Job {
     ) -> ([usize; DC_PER_FRAME], [f64; DC_PER_FRAME], [f64; DC_PER_FRAME]) {
         let step = self.color_step();
         if step >= DC_PER_FRAME {
-            let (pat, p0, dp, boff) = self.frame_target(map, idx, f);
-            let mut phb = [0.0; DC_PER_FRAME];
-            for j in 0..DC_PER_FRAME {
-                phb[j] = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
-            }
+            let g = &self.geometry;
+            let x0 = g.frame_x(self.zone_cluster(idx), f);
+            let xc = x0 + (FRAME_CBS / 2) as f64;
+            let pat = self.choose_at(map, xc);
+            let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+            let phb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
             return ([pat; DC_PER_FRAME], phb, [dp; DC_PER_FRAME]);
         }
         let g = &self.geometry;
@@ -346,25 +356,25 @@ impl Job {
         let mut pats = [0usize; DC_PER_FRAME];
         let mut phb = [0.0; DC_PER_FRAME];
         let mut dphs = [0.0; DC_PER_FRAME];
-        let mut cached: Option<(usize, f64, f64, [f32; DC_PER_FRAME])> = None;
+        let mut cached: Option<(usize, f64, [f64; DC_PER_FRAME])> = None;
         let mut j0 = 0usize;
         while j0 < DC_PER_FRAME {
             let j1 = (j0 + step).min(DC_PER_FRAME);
             let dx = ((j0 + j1) * BLOCK_CBS) as f64 * 0.5;
             let pat = self.choose_at_rt(map, r_f0, turns_f0 + dx * dturns);
-            let (p0, dp, boff) = match cached {
-                Some((cp, cp0, cdp, cboff)) if cp == pat => (cp0, cdp, cboff),
+            let (dp, cphb) = match cached {
+                Some((cp, cdp, cphb)) if cp == pat => (cdp, cphb),
                 _ => {
                     let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
-                    let boff = block_offsets(&self.phase, &self.palette[pat], x0);
-                    cached = Some((pat, p0, dp, boff));
-                    (p0, dp, boff)
+                    let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                    cached = Some((pat, dp, cphb));
+                    (dp, cphb)
                 }
             };
             for j in j0..j1 {
                 pats[j] = pat;
                 dphs[j] = dp;
-                phb[j] = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
+                phb[j] = cphb[j];
             }
             j0 = j1;
         }
@@ -404,8 +414,9 @@ pub fn design_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> ClusterDesig
     {
         let _tt = prof::timer(&prof::T_TARGET);
         let step = job.color_step();
+        let snap = job.phase.block_phi_bins > 0;
         for f in 0..ecc::DESIGN_FRAMES {
-            if step >= DC_PER_FRAME {
+            if step >= DC_PER_FRAME && !snap {
                 let (_pat, p0, dp, boff) = job.frame_target(map, idx, f);
                 jobs.push(FrameJob::uniform(f, bis[f], p0, dp, boff));
             } else {
@@ -467,35 +478,86 @@ pub struct GenStats {
 }
 
 pub struct PreparedCluster {
-    pub design: ClusterDesign,
-    pub ldc_base: Vec<u8>,
+    pub idx: u64,
+    pub st429: BState,
+    pub dc430_mask: u32,
+    pub bis: Vec<[u8; 3]>,
+    pub job0: FrameJob,
+    pub score: f64,
+    pub nonrobust: u32,
     pub user_base: Vec<u8>,
     pub rows_tail: Vec<u8>,
 }
 
 pub fn prepare_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> PreparedCluster {
-    let design = design_cluster(job, map, idx);
-    let mut ldc_base = vec![0u8; (ecc::DESIGN_FRAMES + 1) * LDC_COLS];
-    {
-        let _tl = prof::timer(&prof::T_LDC);
+    let psn = job.psn(idx);
+    let (bis, jobs) = {
+        let _t = prof::timer(&prof::T_DESIGN);
+        count(&prof::N_DESIGN);
+        let bis = ecc::bis_cluster(psn, job.bis_flags);
+        let mut jobs = Vec::with_capacity(ecc::DESIGN_FRAMES);
+        let _tt = prof::timer(&prof::T_TARGET);
+        let step = job.color_step();
+        let snap = job.phase.block_phi_bins > 0;
         for f in 0..ecc::DESIGN_FRAMES {
-            let row = pp17::frame_row(&design.frames[f]);
-            for v in 0..LDC_COLS {
-                ldc_base[f * LDC_COLS + v] = row[ldc_byte_pos(v)];
+            if step >= DC_PER_FRAME && !snap {
+                let (_pat, p0, dp, boff) = job.frame_target(map, idx, f);
+                jobs.push(FrameJob::uniform(f, bis[f], p0, dp, boff));
+            } else {
+                let (_pats, phb, dphs) = job.frame_block_targets(map, idx, f);
+                let mut blocks = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
+                let mut last_dp = f64::NAN;
+                let mut last_bin = (0i32, 0.0f64);
+                for j in 0..DC_PER_FRAME {
+                    let dp = dphs[j];
+                    if dp != last_dp {
+                        last_bin = crate::plan::phase_bin(dp);
+                        last_dp = dp;
+                    }
+                    blocks[j] = BlockTarget { phase_b: phb[j], dphase: dp, dbin: last_bin.0, dq: last_bin.1 };
+                }
+                jobs.push(FrameJob { frame_no: f, bis: bis[f], blocks });
             }
         }
-    }
-    let psn = job.psn(idx);
-    let user_base = {
+        (bis, jobs)
+    };
+    let mut ldc_base = vec![0u8; (ecc::DESIGN_FRAMES + 1) * LDC_COLS];
+    let out = {
+        let _t = prof::timer(&prof::T_DESIGN);
+        TL_PLANNER
+            .with(|pl| {
+                let mut pl = pl.borrow_mut();
+                if pl.is_none() {
+                    let mut p = Planner::new(job.lock.params());
+                    p.shared = true;
+                    *pl = Some(p);
+                }
+                pl.as_mut().unwrap().plan_range_ldc(
+                    &jobs,
+                    job.lock.canon(),
+                    0,
+                    BRIDGE_BLOCKS,
+                    jobs.len() * DC_PER_FRAME,
+                    &mut ldc_base,
+                )
+            })
+            .expect("cluster design infeasible")
+    };
+    let (user_base, rows_tail) = {
         let _tu = prof::timer(&prof::T_USER);
-        ecc::solve_user(&ldc_base, psn)
+        ecc::prepare_user_and_tail(&ldc_base, &bis, psn)
     };
-    let rows_tail = {
-        let _te = prof::timer(&prof::T_ECC);
-        let rows = ecc::merge_rows(&ecc::ldc_cluster(&ecc::scrambled_stream(&user_base, psn)), &design.bis);
-        rows[LAST_DESIGN * FRAME_BYTES..FRAMES * FRAME_BYTES].to_vec()
-    };
-    PreparedCluster { design, ldc_base, user_base, rows_tail }
+    PreparedCluster {
+        idx,
+        st429: out.st429,
+        dc430_mask: out.dc430_mask,
+        bis,
+        job0: jobs[0],
+        score: out.score as f64,
+        nonrobust: out.nonrobust,
+        user_base,
+        rows_tail,
+    }
 }
 
 struct FinishedCluster {
@@ -518,6 +580,12 @@ impl GenStats {
 }
 
 pub type BridgeCache = HashMap<(u8, i8, i16, i32, u8), Option<([u8; 20], f32, u32, bool)>>;
+type SharedBridgeCache = HashMap<(u8, i8, i16, i32, u8, u32), Option<([u8; 20], f32, u32, bool)>>;
+
+fn shared_bridge_cache() -> &'static RwLock<SharedBridgeCache> {
+    static BC: OnceLock<RwLock<SharedBridgeCache>> = OnceLock::new();
+    BC.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 /// Return `(dbin0, phi16, dq0)` when blocks `0..BRIDGE_BLOCKS` of `job0` share one
 /// period bin and continuous linear phase, or `None` for non-uniform bridge blocks.
@@ -570,8 +638,14 @@ pub fn solve_bridge_blocks(
             if let Some(&cached) = cache.get(&key) {
                 return (cached, true);
             }
+            let skey = (start.prev, start.level, start.rds, dbin0, phi16, canon.pack());
+            if let Some(&cached) = shared_bridge_cache().read().unwrap().get(&skey) {
+                cache.insert(key, cached);
+                return (cached, true);
+            }
             let cached_job = FrameJob::uniform(0, [0, 0, 0], phi16 as f64 / 16.0, dq0, [0.0; DC_PER_FRAME]);
             let res = solve_bridge_uncached(planner, canon, &cached_job, start);
+            shared_bridge_cache().write().unwrap().insert(skey, res);
             cache.insert(key, res);
             return (res, false);
         }
@@ -598,6 +672,7 @@ impl Finisher {
         wide.beam_in = 0.0;
         planner.wide = Some(wide);
         let _ = ecc::bridge_delta_info();
+        ecc::apply_bridge_delta_b20(&[0u8; 20], &mut [], &mut []);
         Finisher {
             planner,
             strat: job.strategy.strategy(),
@@ -723,8 +798,7 @@ impl Finisher {
         if !job.continuous() {
             self.state = pp17::initial_state();
         }
-        let d = &pc.design;
-        let psn = job.psn(d.idx);
+        let psn = job.psn(pc.idx);
         let canon = job.lock.canon();
 
         let (bridged_entry, _) = {
@@ -737,8 +811,12 @@ impl Finisher {
                 rds: self.state.rds as i16,
                 m2: NO_M2,
             };
-            let cache = if job.lock.bis_suffix { Some(&mut self.bridge_cache) } else { None };
-            solve_bridge_blocks(&mut self.planner, canon, &d.job0, start, cache)
+            let cache = if job.lock.bis_suffix || job.lock.bis_phi_bins > 0 || job.lock.super_block {
+                Some(&mut self.bridge_cache)
+            } else {
+                None
+            };
+            solve_bridge_blocks(&mut self.planner, canon, &pc.job0, start, cache)
         };
 
         let mut user = pc.user_base.clone();
@@ -752,32 +830,26 @@ impl Finisher {
             }
             self.stats.score += bsc as f64;
             self.stats.nonrobust_decisions += bnr as u64;
-            let mut ldc_work = pc.ldc_base.clone();
-            ldc_work[..20].copy_from_slice(&b20);
-            ecc::apply_bridge_delta(&ldc_work, psn, &mut user, &mut rows_tail);
+            ecc::apply_bridge_delta_b20(&b20, &mut user, &mut rows_tail);
         } else {
             self.stats.bridge_failures += 1;
             if log_failure {
-                eprintln!("bridge failure: cluster {} incoming state {:?}", d.idx, self.state);
+                eprintln!("bridge failure: cluster {} incoming state {:?}", pc.idx, self.state);
             }
         }
 
-        let mut st_tail = ChanState { level: d.st429.level, rds: d.st429.rds as i32, prev: d.st429.prev, term: false };
+        let mut st_tail =
+            ChanState { level: pc.st429.level, rds: pc.st429.rds as i32, prev: pc.st429.prev, term: false };
         let dc0_mask = {
             let _tm = prof::timer(&prof::T_MOD);
             pp17::modulate_tail_fast(&rows_tail, LAST_DESIGN, &mut st_tail, &self.strat, &self.link)
         };
-        let mut expected_mask = 0u32;
-        let planned = &d.frames[LAST_DESIGN];
-        for j in 0..DC_PER_FRAME - 1 {
-            expected_mask |= (planned[dc_pos(j)] as u32) << j;
-        }
-        let tail_bad = dc0_mask != expected_mask;
+        let tail_bad = dc0_mask != pc.dc430_mask;
         if tail_bad {
             self.stats.tail_mismatch += 1;
         }
         if tail_bad || !bridged {
-            let full_rows = ecc::merge_rows(&ecc::ldc_cluster(&ecc::scrambled_stream(&user, psn)), &d.bis);
+            let full_rows = ecc::merge_rows(&ecc::ldc_cluster(&ecc::scrambled_stream(&user, psn)), &pc.bis);
             let mut segs: Vec<Seg> = (0..FRAMES)
                 .map(|f| Seg::Frame {
                     bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]),
@@ -794,9 +866,9 @@ impl Finisher {
 
         self.state = st_tail;
         self.stats.clusters += 1;
-        self.stats.score += d.score;
+        self.stats.score += pc.score;
         self.stats.frames_designed += ecc::DESIGN_FRAMES as u64;
-        self.stats.nonrobust_decisions += d.nonrobust as u64;
+        self.stats.nonrobust_decisions += pc.nonrobust as u64;
         user
     }
 }
@@ -871,11 +943,19 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
         256usize.max(rayon::current_num_threads() * 2) as u64
     };
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<PreparedCluster>, Vec<FinishedCluster>)>(2);
+    let (tx_io, rx_io) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>, Vec<u8>)>(2);
     let stats = std::thread::scope(|sc| {
-        // One writer owns the true hand-over state and repairs mismatching candidates.
-        let h = sc.spawn(move || {
+        let h_io = sc.spawn(move || {
             let mut img = OpenOptions::new().create(true).write(true).open(&job.out).expect("open output");
             let mut states = std::fs::File::create(job.states_path()).expect("open states");
+            for (first, buf, sbuf) in rx_io {
+                img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
+                img.write_all(&buf).unwrap();
+                states.write_all(&sbuf).unwrap();
+            }
+        });
+        // One writer owns the true hand-over state and repairs mismatching candidates.
+        let h = sc.spawn(move || {
             let mut fin = Finisher::new(job);
             let mut done = 0u64;
             for (first, prepared, candidates) in rx {
@@ -904,13 +984,12 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
                         }
                     }
                     if fin.stats.bridge_failures != failures {
-                        eprintln!("bridge failure: cluster {} incoming state {:?}", pc.design.idx, s);
+                        eprintln!("bridge failure: cluster {} incoming state {:?}", pc.idx, s);
                     }
                 }
-                img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
-                img.write_all(&buf).unwrap();
-                states.write_all(&sbuf).unwrap();
-                done += prepared.len() as u64;
+                let batch_n = prepared.len() as u64;
+                tx_io.send((first, buf, sbuf)).unwrap();
+                done += batch_n;
                 if progress {
                     let el = t0.elapsed().as_secs_f64();
                     eprintln!(
@@ -922,7 +1001,7 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
                     );
                 }
             }
-            fin.stats.seconds = t0.elapsed().as_secs_f64();
+            drop(tx_io);
             fin.stats
         });
         let mut done = 0u64;
@@ -936,7 +1015,10 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
             done += n;
         }
         drop(tx);
-        h.join().unwrap()
+        let mut st = h.join().unwrap();
+        h_io.join().unwrap();
+        st.seconds = t0.elapsed().as_secs_f64();
+        st
     });
     prof::dump();
     stats

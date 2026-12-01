@@ -40,7 +40,7 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 - **DC 锁与光驱鲁棒性**：通过镜像对称码字与交替裕量锁定光驱的贪心 DC 控制位（`--gm 3`），谱线幅度达到理想二值光栅（`2/π`）的 ~94.8%，在 8 种块末判据光驱变体下逐位一致（在含峰值/平方和在内的全部 16 种变体下差异仅 `~10⁻⁶`）。
 - **切向相位分集抗散斑**：默认 `--radial free --block-jitter 1 --block-group 4`（已获 BD-RE 实盘验证），在阳光等点光源下呈现均匀细颗粒，不依赖跨轨道相位对齐，也不依赖猜测光驱的具体 DC 算法。
 - **高性能 Rust 引擎 + 可选 CUDA 加速**：
-  - 25 GB 整盘生成（381,856 簇）：16 核 CPU 无损约 **45–53 分钟**（常驻内存约 350 MB，开启 `--bis-suffix` 稳态可提速 **~2.7×**），启用可选 CUDA 生成（`--gpu`，可附加 `--gpu-bis-suffix`）稳态可提速 **~3.1×–4.7×**。
+  - 25 GB 整盘生成（381,856 簇）：16 核 CPU 无损约 **45–53 分钟**（常驻内存约 350 MB，开启 `--bis-suffix` 稳态可提速 **~2.7×**），启用 CPU `--fast` 快速模式约 **4.05 分钟（~15×）**（加权衍射效率损失仅 **-0.18%**，sRGB 色域覆盖 **99.83%**，`Δxy ≤ 0.0022`，白黑对比度 `31.5:1 → 29.8:1`，16 路光驱变体 **0** 比特差异；详见 [`docs/performance.md`](docs/performance.md#cpu-fast-mode-rayink-generate---fast--measured-trade-offs)），启用可选 CUDA 生成（`--gpu`，可附加 `--gpu-bis-suffix`）稳态可提速 **~3.1×–4.7×**。
   - 独立整盘验收模拟器（仅读最终用户数据镜像）：CPU 约 **18.1 分钟**，启用可选 CUDA 加速约 **4.2 分钟（4.3×）**。
 - **诊断与微调辅助工具**：内置径向诊断测试卡（`rayink card`）、基于 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准结果的残余扭转微调（`rayink twist`）以及 RAW 校色色卡（`rayink calchart` + `tools/fit_profile.py`）。
 
@@ -98,6 +98,11 @@ rayink preview --image pic.png --out out/preview.png \
 rayink generate --image pic.png --out out/art.img \
     --media bd-r \
     --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
+
+# CPU 快速模式（16 线程整盘约 4 分钟；加权衍射效率损失 -0.18%，最差 R620 -0.52%，16 变体 0 差异）
+rayink generate --image pic.png --out out/art.img \
+    --media bd-r \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --fast
 
 # 生成 BD-RE 镜像（默认备用区，LBA 0 = PSN 0x120000）
 rayink generate --image pic.png --out out/art.img \

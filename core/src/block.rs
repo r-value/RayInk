@@ -691,7 +691,8 @@ impl BlockSolver {
                         }
                         let drds = ct.w_drds[c_cls][wi] as i32;
                         let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
-                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
+                        let nr_idx = (r_idx as isize + dr_idx as isize) as usize;
+                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + nr_idx) as u16;
                         self.relax_c(
                             (li + dl) & (RING_C - 1),
                             ncid,
@@ -711,7 +712,8 @@ impl BlockSolver {
                         }
                         let drds = ct.w_drds[c_cls][wi] as i32;
                         let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
-                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
+                        let nr_idx = (r_idx as isize + dr_idx as isize) as usize;
+                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + nr_idx) as u16;
                         self.relax_c(
                             (li + dl) & (RING_C - 1),
                             ncid,

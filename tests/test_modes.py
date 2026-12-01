@@ -155,6 +155,85 @@ def test_cartesian_map():
     assert max(block_end) == 0, v["variant_diff_bits"]
 
 
+def test_fast_mode_and_efficiency_budget(tmp_path):
+    rng = np.random.default_rng(19)
+    w = rng.integers(1, 64, (4, 64, len(PALETTE)))
+    w[..., -1] = 255 - w[..., :-1].sum(axis=-1)
+    map_path = tmp_path / "fast.map"
+    w.astype(np.uint8).tofile(map_path)
+    geo = runner.NOMINAL_GEOMETRY
+    r0 = art.radius_of_cluster(geo, 0)
+
+    def make_job(name, lock, phase, **kw):
+        return dict(
+            geometry=geo, lba0_psn=0x100000, clusters=32, palette=PALETTE,
+            phase=phase, fallback=len(PALETTE) - 1, lock=lock,
+            map=dict(path=str(map_path), nr=4, nt=64, r_in_mm=r0, r_out_mm=r0 + 0.05),
+            stripe_tracks=0, color_blocks=4, dither_cells=16384,
+            out=str(tmp_path / f"{name}.img"), **kw,
+        )
+
+    base_job = make_job(
+        "base",
+        lock=dict(g_m=3, beam_in=5.0),
+        phase=dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=4, seed=5),
+    )
+    g_base = runner.generate(base_job, quiet=True)
+    v_base = runner.verify(base_job, variants_every=8, quiet=True)
+    assert g_base["bridge_failures"] == 0 and g_base["tail_mismatch"] == 0
+    assert v_base["chain_breaks"] == 0
+
+    fast_job = make_job(
+        "fast",
+        lock=art.fast_lock(g_m=3, snapped=True),
+        phase=dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=4, block_phi_bins=8, seed=5),
+        finish_mode="parallel", finish_chain=16, batch_clusters=32,
+    )
+    g_fast = runner.generate(fast_job, quiet=True)
+    v_fast = runner.verify(fast_job, variants_every=8, quiet=True)
+    assert g_fast["bridge_failures"] == 0 and g_fast["tail_mismatch"] == 0
+    assert v_fast["chain_breaks"] == 0
+    assert max(v_fast["variant_diff_bits"]) == 0, v_fast["variant_diff_bits"]
+
+    base_amps = {p["name"]: p["amp_coherent"] for p in v_base["patterns"]}
+    tot_frames = sum(p["frames"] for p in v_fast["patterns"])
+    weighted_eta_delta = sum(
+        ((p["amp_coherent"] / base_amps[p["name"]]) ** 2 - 1.0) * p["frames"] / tot_frames
+        for p in v_fast["patterns"]
+    )
+    assert weighted_eta_delta >= -0.01, weighted_eta_delta
+
+    # Also exercise the `rayink-core gen --fast` preset flag directly on the baseline job.
+    cli_job = make_job(
+        "fast_cli",
+        lock=dict(g_m=3, beam_in=5.0),
+        phase=dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=4, seed=5),
+    )
+    g_cli = runner.generate(cli_job, fast=True, quiet=True)
+    assert g_cli["bridge_failures"] == 0 and g_cli["tail_mismatch"] == 0
+
+    # Continuous-phase fallback (no block_phi_bins, bis_phi_bins=16).
+    cont_job = make_job(
+        "fast_cont",
+        lock=art.fast_lock(g_m=3, snapped=False),
+        phase=dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=4, seed=5),
+        finish_mode="parallel", finish_chain=16, batch_clusters=32,
+    )
+    g_cont = runner.generate(cont_job, quiet=True)
+    v_cont = runner.verify(cont_job, variants_every=8, quiet=True)
+    assert g_cont["bridge_failures"] == 0 and g_cont["tail_mismatch"] == 0
+    assert v_cont["chain_breaks"] == 0
+    assert max(v_cont["variant_diff_bits"]) == 0, v_cont["variant_diff_bits"]
+
+
+def test_cli_fast_rejects_gpu(tmp_path):
+    import pytest
+    from rayink.__main__ import main as cli_main
+
+    with pytest.raises(SystemExit):
+        cli_main(["generate", "--testcard", "--out", str(tmp_path / "x.img"), "--fast", "--gpu"])
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):
