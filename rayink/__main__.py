@@ -326,6 +326,18 @@ def cmd_preview(a):
 
 
 def cmd_generate(a):
+    if a.stream:
+        if a.gpu:
+            raise SystemExit("--stream is currently supported in CPU mode (combine with --fast for >250 MB/s)")
+        if a.data or a.base_iso:
+            raise SystemExit("--stream currently supports pure artwork jobs starting at LBA 0 (no --data / --base-iso)")
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            return _cmd_generate_impl(a)
+    return _cmd_generate_impl(a)
+
+
+def _cmd_generate_impl(a):
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
@@ -449,11 +461,14 @@ def cmd_generate(a):
         clusters, first_cluster, clusters * 65536 / 2 ** 30,
         float(sp.radius_of_cluster(off + first_cluster)),
         float(sp.radius_of_cluster(off + first_cluster + clusters)), a.out))
-    if a.gpu:
+    if a.stream:
+        sys.stderr.flush()
+        st = runner.generate_stream(job, bis_suffix=a.bis_suffix, fast=a.fast)
+    elif a.gpu:
         st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup,
                                  bis_suffix=a.gpu_bis_suffix or a.bis_suffix)
     else:
-        st = runner.generate(job, bis_suffix=a.bis_suffix)
+        st = runner.generate(job, bis_suffix=a.bis_suffix, fast=a.fast)
     if hybrid is not None and hybrid["mode"] == "udf":
         u = udf.verify_udf_image(a.out)
         print("UDF 2.01 verified: label=%r, %d file(s), %d dir(s), %s (AVDP@256 + backup AVDP@%d OK)" % (
@@ -722,6 +737,8 @@ def main(argv=None):
     add_artwork_args(g)
     g.add_argument("--fast", action="store_true",
                    help="CPU fast mode (~15x faster, ~4 min/25 GB on 16 threads, -0.18%% weighted diffraction efficiency, 0/16 variant diffs)")
+    g.add_argument("--stream", action="store_true",
+                   help="stream raw 64 KiB clusters directly to stdout without writing an image file (metadata saved under --out prefix; logs go to stderr)")
     g.add_argument("--bis-suffix", action="store_true",
                    help="enable opt-in split-layer suffix memo for fixed-BIS blocks (CPU or GPU)")
     g.add_argument("--gpu", action="store_true", help="use CUDA generator (gpugen + %s)" % default_gpugen_lib)
