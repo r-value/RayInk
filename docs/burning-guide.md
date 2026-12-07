@@ -83,6 +83,14 @@ rayink generate --image my_art.png --out out/art.img \
 
 - **Orientation**: Provide the image as seen from the **data side** (no mirroring needed unless `--mirror` is set). The image center aligns with the disc center, its shorter side fits `--r-out` (or `--fit-radius`), and azimuth `0` points to the right (`--rotate` rotates in turns).
 - **Quick test band**: Use `--r-out 30` to generate only the inner ring first and verify orientation/twist before committing to a full-disc burn.
+- **Zero-disk streaming (`--stream`)**: Pipe raw 64 KiB clusters directly from CPU generation to a raw burner (`stdout` carries raw user data; progress and stats go to `stderr`; metadata sidecars still save under `--out` without creating a 25 GB `.img` file on disk). Combine with `--fast` (~2.7 min/25 GB on 16 threads) so generation stays well ahead of optical write speed, and optionally `--first-cluster N` for partial BD-RE overwrites:
+
+```bash
+rayink generate --image my_art.png --out out/art-meta \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] \
+    --fast --stream | cdrskin -v dev=/dev/sr0 -data tsize=25025314816 -
+```
+
 - **Verification**: Always inspect the simulated burn before burning a physical disc:
 
 ```bash

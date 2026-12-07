@@ -173,6 +173,8 @@ def cmd_preview(a):
     geo, lba0, user = disc_setup(a)
     hybrid = None
     if a.data or a.base_iso:
+        if a.first_cluster:
+            raise SystemExit("--first-cluster cannot be combined with --data / --base-iso")
         hybrid = udf.plan_hybrid_layout(
             geo, lba0, user,
             data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
@@ -349,6 +351,8 @@ def _cmd_generate_impl(a):
 
     hybrid = None
     if a.data or a.base_iso:
+        if a.first_cluster:
+            raise SystemExit("--first-cluster cannot be combined with --data / --base-iso")
         hybrid = udf.plan_hybrid_layout(
             geo, lba0, user,
             data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
@@ -369,8 +373,9 @@ def _cmd_generate_impl(a):
         r_in = max(a.r_in, r_first) if a.r_in else r_first
         r_out = min(a.r_out, r_last) if a.r_out else r_last
         end_cluster = art.clusters_for_radius(geo, r_out, lba0, user)
-        default_clusters = max(end_cluster - first_cluster, 1)
-        clusters = min(a.clusters or default_clusters, user - first_cluster)
+        if not a.clusters and end_cluster <= first_cluster:
+            raise SystemExit("--r-out (%.3f mm) ends at or before --first-cluster %d" % (r_out, first_cluster))
+        clusters = min(a.clusters or (end_cluster - first_cluster), user - first_cluster)
 
     _g, palette, lock, strategy, cal, mixer = setup(a)
 

@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import numpy as np
 from .ref.bdconst import *
@@ -70,7 +71,8 @@ def generate_stream(job, bis_suffix=False, fast=False):
             if line.startswith("RAYINK_STATS "):
                 stats = json.loads(line[len("RAYINK_STATS "):])
             else:
-                os.write(2, line.encode("utf-8", errors="backslashreplace"))
+                sys.stderr.write(line)
+                sys.stderr.flush()
         rc = proc.wait()
         if rc != 0:
             raise subprocess.CalledProcessError(rc, [BIN, "gen", path, *extra])
