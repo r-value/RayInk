@@ -330,7 +330,7 @@ def cmd_generate(a):
         if a.gpu:
             raise SystemExit("--stream is currently supported in CPU mode (combine with --fast for >250 MB/s)")
         if a.data or a.base_iso:
-            raise SystemExit("--stream currently supports pure artwork jobs starting at LBA 0 (no --data / --base-iso)")
+            raise SystemExit("--stream currently supports pure artwork jobs (no --data / --base-iso)")
         import contextlib
         with contextlib.redirect_stdout(sys.stderr):
             return _cmd_generate_impl(a)
@@ -362,11 +362,15 @@ def _cmd_generate_impl(a):
         r_in = hybrid["art_r_in_mm"]
         r_out = hybrid["art_r_out_mm"]
     else:
-        # the picture can only start where the image starts: at LBA 0, which is not r0 when there is a spare area
-        first_cluster = 0
+        # the picture can only start where the image starts unless --first-cluster is explicitly requested
+        first_cluster = a.first_cluster
+        if first_cluster < 0 or first_cluster >= user:
+            raise SystemExit("--first-cluster must be in [0, %d)" % user)
         r_in = max(a.r_in, r_first) if a.r_in else r_first
         r_out = min(a.r_out, r_last) if a.r_out else r_last
-        clusters = min(a.clusters or art.clusters_for_radius(geo, r_out, lba0, user), user)
+        end_cluster = art.clusters_for_radius(geo, r_out, lba0, user)
+        default_clusters = max(end_cluster - first_cluster, 1)
+        clusters = min(a.clusters or default_clusters, user - first_cluster)
 
     _g, palette, lock, strategy, cal, mixer = setup(a)
 
@@ -673,6 +677,7 @@ def add_artwork_args(p):
     p.add_argument("--fit-radius", type=float, default=None, help="disc radius that touches the image border")
     p.add_argument("--mirror", action="store_true")
     p.add_argument("--rotate", type=float, default=0.0, help="rotate the picture (turns)")
+    p.add_argument("--first-cluster", type=int, default=0, help="starting cluster offset (default: 0; useful for BD-RE partial overwrite)")
     p.add_argument("--clusters", type=int, default=0, help="number of clusters to write (default: up to r-out)")
     p.add_argument("--cell-um", type=float, default=50.0,
                    help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps (0 = native image resolution)")

@@ -947,10 +947,9 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
     let stats = std::thread::scope(|sc| {
         let h_io = sc.spawn(move || {
             if job.out == "-" {
-                assert_eq!(job.first_cluster, 0, "stdout streaming requires first_cluster == 0");
                 let stdout = std::io::stdout();
                 let mut out = std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
-                let mut expected = 0u64;
+                let mut expected = job.first_cluster;
                 for (first, buf, _sbuf) in rx_io {
                     assert_eq!(first, expected, "out-of-order cluster during stdout stream");
                     out.write_all(&buf).expect("write stdout");
