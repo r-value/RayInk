@@ -15,7 +15,8 @@ from .ref.bdconst import CLUSTER_USER_BYTES, RUB_CBS, WOBBLE_CBS
 # Disc canvas palette (linear/sRGB display tones for non-artwork regions)
 BG_OUTER = (0.10, 0.10, 0.12)
 BG_DISC = (0.20, 0.21, 0.24)
-BG_DATA = (0.25, 0.32, 0.42)
+BG_DATA = art.DATA_RING_COLOR
+BG_DATA_EDGE = art.DATA_RING_EDGE
 BG_HOLE = (0.05, 0.05, 0.06)
 
 # Benchmark reference throughput from README (16-thread Zen 3 CPU)
@@ -322,16 +323,22 @@ def sample_disc_testcard(kind, size, r_in, r_out, view_mm=60.0):
     return rgb, active, active.copy()
 
 
-def _base_disc_canvas(r, data_ring_mm=None, meta_ring_mm=None):
+def _base_disc_canvas(r, data_ring_mm=None, meta_ring_mm=None, data_ring="inner", view_mm=60.0):
     """Create neutral physical disc background (hole / plastic / reserved data ring / outer frame)."""
     canvas = np.empty(r.shape + (3,), dtype=np.float64)
     canvas[:] = BG_OUTER
     canvas[(r >= 7.5) & (r <= 60.0)] = BG_DISC
-    for ring_mm in (data_ring_mm, meta_ring_mm):
-        if ring_mm is not None:
-            r0, r1 = float(ring_mm[0]), float(ring_mm[1])
-            if r1 > r0:
-                canvas[(r >= r0) & (r < r1)] = BG_DATA
+    px_mm = 2.0 * float(view_mm) / float(r.shape[0])
+    if meta_ring_mm is not None:
+        art.paint_reserved_ring(
+            canvas, r, meta_ring_mm[0], meta_ring_mm[1], px_mm,
+            side="inner", fill=BG_DATA, edge=BG_DATA_EDGE,
+        )
+    if data_ring_mm is not None:
+        art.paint_reserved_ring(
+            canvas, r, data_ring_mm[0], data_ring_mm[1], px_mm,
+            side=data_ring, fill=BG_DATA, edge=BG_DATA_EDGE,
+        )
     canvas[r < 7.5] = BG_HOLE
     return canvas
 
@@ -407,15 +414,25 @@ def evaluate_disc(
     view_mm=60.0,
     data_ring_mm=None,
     meta_ring_mm=None,
+    data_ring=None,
 ):
     """Render target/predict/gamut/viewing-angle panels and collect diagnostic metrics."""
     size = target_rgb.shape[0]
     _x, _y, r, az = disc_canvas_grid(size, view_mm)
 
-    target_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
-    predict_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
-    gamut_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
-    view_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
+    if data_ring is not None:
+        ring_side = data_ring
+    elif data_ring_mm is not None and active_mask.any():
+        r_data_mid = 0.5 * (float(data_ring_mm[0]) + float(data_ring_mm[1]))
+        r_act_mid = 0.5 * (float(r[active_mask].min()) + float(r[active_mask].max()))
+        ring_side = "outer" if r_data_mid >= r_act_mid else "inner"
+    else:
+        ring_side = "inner"
+
+    target_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=ring_side, view_mm=view_mm)
+    predict_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=ring_side, view_mm=view_mm)
+    gamut_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=ring_side, view_mm=view_mm)
+    view_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=ring_side, view_mm=view_mm)
 
     n_active = int(active_mask.sum())
     if n_active == 0:
@@ -533,6 +550,9 @@ def draw_overlays(rgb, layout_info, view_mm=60.0):
         for r_mm in (hyb["data_r_in_mm"], hyb["data_r_out_mm"]):
             rp = r_mm * px_per_mm
             draw.ellipse([c - rp, c - rp, c + rp, c + rp], outline=(110, 185, 255), width=2)
+        if hyb.get("data_ring") == "outer" and hyb.get("meta_r_out_mm", 0.0) > hyb.get("meta_r_in_mm", 0.0):
+            rp = hyb["meta_r_in_mm"] * px_per_mm
+            draw.ellipse([c - rp, c - rp, c + rp, c + rp], outline=(110, 185, 255), width=1)
         r_mid = 0.5 * (hyb["data_r_in_mm"] + hyb["data_r_out_mm"]) * px_per_mm
         lbl = "DATA %s" % udf.format_size(hyb["data_bytes"])
         draw.text(
@@ -560,8 +580,11 @@ def draw_overlays(rgb, layout_info, view_mm=60.0):
 
     # Cardinal azimuth ticks & labels (0=R, 90=G, 180=B, 270=W); labels sit in the unused
     # inner plastic ring (r = 15.5 mm) so they never clip at the canvas edge or cover artwork.
-    r_tick0 = min(layout_info["r_out_mm"] + 0.4, 59.4) * px_per_mm
-    r_tick1 = min(layout_info["r_out_mm"] + 2.2, 59.8) * px_per_mm
+    r_outer_content = layout_info["r_out_mm"]
+    if hyb is not None and hyb["data_r_out_mm"] > hyb["data_r_in_mm"]:
+        r_outer_content = max(r_outer_content, float(hyb["data_r_out_mm"]))
+    r_tick0 = min(r_outer_content + 0.4, 59.4) * px_per_mm
+    r_tick1 = min(r_outer_content + 2.2, 59.8) * px_per_mm
     r_in_tick0 = 20.5 * px_per_mm
     r_in_tick1 = min(layout_info["r_in_mm"] - 0.5, 23.2) * px_per_mm
     r_lbl = 15.5 * px_per_mm
