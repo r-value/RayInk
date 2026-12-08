@@ -11,7 +11,7 @@ from PIL import Image
 import pytest
 
 from rayink import __main__ as cli
-from rayink import art, geometry, udf
+from rayink import art, geometry, preview, runner, udf
 
 
 def _nominal_geo():
@@ -938,3 +938,166 @@ def test_external_udf_readers_optional(tmp_path):
             raw = extracted_file.read_bytes()
             assert len(raw) == exp_size
             assert hashlib.sha256(raw).hexdigest() == exp_sha
+
+
+def _count_rgb(arr_u8, target_rgb, tol=2):
+    tgt = np.round(np.asarray(target_rgb, dtype=np.float64) * 255.0).astype(np.int16)
+    return int((np.abs(arr_u8.astype(np.int16) - tgt).max(axis=-1) <= tol).sum())
+
+
+def test_preview_renders_data_ring_pixels_tiny_and_large(tmp_path):
+    img_path = tmp_path / "cover.png"
+    arr = np.full((128, 128, 3), (30, 140, 60), dtype=np.uint8)
+    Image.fromarray(arr).save(img_path)
+
+    tiny_dir = tmp_path / "tiny"
+    tiny_dir.mkdir()
+    (tiny_dir / "tiny.bin").write_bytes(b"A" * 100)
+
+    big_dir = tmp_path / "big"
+    big_dir.mkdir()
+    with open(big_dir / "movie.mkv", "wb") as f:
+        f.truncate(5 * 1024 ** 3)
+
+    size = 256
+    _x, _y, r, _az = preview.disc_canvas_grid(size, 60.0)
+
+    for ring in ("inner", "outer"):
+        out_tiny = tmp_path / f"tiny_{ring}.png"
+        rep_tiny = tmp_path / f"tiny_{ring}.json"
+        cli.main([
+            "preview", "--image", str(img_path), "--data", str(tiny_dir),
+            "--data-ring", ring, "--out", str(out_tiny), "--report", str(rep_tiny),
+            "--save-all", "--no-overlay", "--fast-palette", "--size", str(size),
+        ])
+        hyb_t = json.loads(rep_tiny.read_text(encoding="utf-8"))["layout"]["hybrid"]
+        for suffix in ("target", "predict", "view", "gamut"):
+            panel = np.asarray(Image.open(tmp_path / f"tiny_{ring}.{suffix}.png"))
+            if ring == "inner":
+                band = (r >= hyb_t["data_r_out_mm"] - 1.2) & (r <= hyb_t["data_r_out_mm"] + 0.1)
+                assert _count_rgb(panel[band], preview.BG_DATA_EDGE) > 0, (ring, suffix)
+            else:
+                band = (r >= hyb_t["data_r_in_mm"] - 0.1) & (r <= hyb_t["data_r_in_mm"] + 1.2)
+                assert _count_rgb(panel[band], preview.BG_DATA_EDGE) > 0, (ring, suffix)
+                meta_band = (r >= hyb_t["meta_r_out_mm"] - 1.2) & (r <= hyb_t["meta_r_out_mm"] + 0.1)
+                assert _count_rgb(panel[meta_band], preview.BG_DATA_EDGE) > 0, (ring, suffix)
+            art_interior = (r >= hyb_t["art_r_in_mm"] + 0.8) & (r < hyb_t["art_r_out_mm"] - 0.8)
+            assert _count_rgb(panel[art_interior], preview.BG_DATA_EDGE) == 0, (ring, suffix)
+
+        out_big = tmp_path / f"big_{ring}.png"
+        rep_big = tmp_path / f"big_{ring}.json"
+        cli.main([
+            "preview", "--image", str(img_path), "--data", str(big_dir),
+            "--data-ring", ring, "--out", str(out_big), "--report", str(rep_big),
+            "--save-all", "--fast-palette", "--size", str(size),
+        ])
+        hyb_b = json.loads(rep_big.read_text(encoding="utf-8"))["layout"]["hybrid"]
+        interior = (r >= hyb_b["data_r_in_mm"] + 0.8) & (r < hyb_b["data_r_out_mm"] - 0.8)
+        rim = (r >= hyb_b["data_r_in_mm"] - 0.4) & (r < hyb_b["data_r_out_mm"] + 0.4)
+        for suffix in ("target", "predict", "view", "gamut"):
+            panel = np.asarray(Image.open(tmp_path / f"big_{ring}.{suffix}.png"))
+            assert _count_rgb(panel[interior], preview.BG_DATA) > 100, (ring, suffix)
+            assert _count_rgb(panel[rim], preview.BG_DATA_EDGE) > 10, (ring, suffix)
+
+
+def test_polar_to_cartesian_and_verify_preview_show_data_ring(tmp_path, monkeypatch):
+    size = 256
+    _x, _y, r, _az = preview.disc_canvas_grid(size, 60.0)
+
+    # Direct polar_to_cartesian unit check: wide inner & narrow outer rings
+    polar = np.zeros((32, 32, 3), dtype=np.float64)
+    polar[16:, :] = (0.2, 0.8, 0.3)
+    img_in = art.polar_to_cartesian(
+        polar, 24.0, 58.0, size=size, r_view=60.0,
+        data_ring_mm=(24.0, 34.0), data_ring="inner",
+    )
+    img_in_u8 = (np.clip(img_in, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    assert _count_rgb(img_in_u8[(r >= 24.6) & (r < 33.4)], art.DATA_RING_COLOR) > 500
+    assert _count_rgb(img_in_u8[(r >= 23.8) & (r < 34.2)], art.DATA_RING_EDGE) > 20
+
+    img_out = art.polar_to_cartesian(
+        polar, 24.0, 57.95, size=size, r_view=60.0,
+        data_ring_mm=(57.95, 58.0), meta_ring_mm=(24.0, 24.002), data_ring="outer",
+    )
+    img_out_u8 = (np.clip(img_out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    assert _count_rgb(img_out_u8[(r >= 57.8) & (r < 59.2)], art.DATA_RING_EDGE) > 20
+    assert _count_rgb(img_out_u8[(r >= 23.0) & (r < 24.2)], art.DATA_RING_EDGE) > 20
+
+    # End-to-end cmd_verify image generation check with mocked Rust accumulator
+    media = geometry.MEDIA["bd-r"]
+    geo = _nominal_geo()
+    pal = art.patterns_for(art.DEFAULT_K)
+    cal = preview.fast_calibrate_palette(pal, art.DEFAULT_K, geo["cb_nm"], phase=dict(mode="free", block_jitter=1.0, block_group=4))
+
+    big_dir = tmp_path / "big_verify"
+    big_dir.mkdir()
+    with open(big_dir / "payload.bin", "wb") as f:
+        f.truncate(3 * 1024 ** 3)
+
+    for ring in ("inner", "outer"):
+        plan = udf.plan_hybrid_layout(
+            geo, media["lba0_psn"], media["clusters"],
+            data_paths=[str(big_dir)], data_ring=ring,
+        )
+        out_iso = tmp_path / f"verify_{ring}.iso"
+        # Write valid tiny UDF image only up to minimal structure by mocking udf.verify_udf_image
+        job = dict(
+            geometry=geo,
+            lba0_psn=media["lba0_psn"],
+            first_cluster=plan["art_first_cluster"],
+            clusters=plan["art_clusters"],
+            palette=pal,
+            phase=dict(mode="free", block_jitter=1.0, block_group=4),
+            map=dict(
+                path=str(out_iso) + ".map", kind="cartesian", w=16, h=16,
+                r_in_mm=plan["art_r_in_mm"], r_out_mm=plan["art_r_out_mm"],
+                r_fit_mm=plan["art_r_out_mm"], mirror=False, rotate_turns=0.0,
+            ),
+            out=str(out_iso),
+        )
+        meta = dict(
+            K=art.DEFAULT_K,
+            light="planck:6500",
+            calibration=cal,
+            hybrid=udf.public_plan_summary(plan),
+        )
+        with open(str(out_iso) + ".job.json", "w", encoding="utf-8") as f:
+            json.dump(job, f)
+        with open(str(out_iso) + ".meta.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        tgt_polar = np.full((32, 64, 3), (0.15, 0.75, 0.25), dtype=np.float32)
+        np.save(str(out_iso) + ".target.npy", tgt_polar)
+
+        def fake_verify(j, variants_every=0, acc=None, dump=None, quiet=False, _plan=plan):
+            acc_path, nr, nt, r_in_v, r_out_v = acc
+            rr = r_in_v + (np.arange(nr) + 0.5) / nr * (r_out_v - r_in_v)
+            in_art = (rr >= _plan["art_r_in_mm"]) & (rr < _plan["art_r_out_mm"])
+            a_arr = np.zeros((nr, nt, len(pal), 2), dtype=np.float32)
+            n_arr = np.zeros((nr, nt, len(pal)), dtype=np.float32)
+            a_arr[in_art, :, 1, 0] = cal[1]["amp_all"] * 10.0
+            n_arr[in_art, :, 1] = 10.0
+            with open(acc_path, "wb") as af:
+                af.write(a_arr.tobytes())
+                af.write(n_arr.tobytes())
+            return dict(
+                clusters=j["clusters"], chain_breaks=0, rds_min=-10, rds_max=10,
+                patterns=[], variant_clusters=0, variant_diff_bits=[], designed_bits_checked=0,
+            )
+
+        monkeypatch.setattr(runner, "verify", fake_verify)
+        monkeypatch.setattr(
+            udf, "verify_udf_image",
+            lambda _p, _plan=plan: dict(
+                volume_label="RAYINK", file_count=1, dir_count=1,
+                data_bytes=_plan["data_bytes"], total_sectors=_plan["total_clusters"] * 32,
+            ),
+        )
+
+        cli.main(["verify", "--job", str(out_iso) + ".job.json", "--size", str(size)])
+
+        data_interior = (r >= plan["data_r_in_mm"] + 0.8) & (r < plan["data_r_out_mm"] - 0.8)
+        data_rim = (r >= plan["data_r_in_mm"] - 0.4) & (r < plan["data_r_out_mm"] + 0.4)
+        for ext in (".preview.png", ".target.png"):
+            rendered = np.asarray(Image.open(str(out_iso) + ext))
+            assert _count_rgb(rendered[data_interior], art.DATA_RING_COLOR) > 100, (ring, ext)
+            assert _count_rgb(rendered[data_rim], art.DATA_RING_EDGE) > 10, (ring, ext)

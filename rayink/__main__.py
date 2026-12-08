@@ -222,6 +222,7 @@ def cmd_preview(a):
         target_rgb, active, covered, mixer, palette, K_eff, geo["cb_nm"],
         light=light, phase=phase, view_deg=a.view_deg, view_mm=a.view_mm,
         data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm,
+        data_ring=hybrid["data_ring"] if hybrid is not None else "inner",
     )
 
     cov, _ = mixer.gamut_coverage()
@@ -556,10 +557,38 @@ def cmd_verify(a):
     acc, n = runner.load_acc(acc_path, nr, nt, len(job["palette"]))
     rgb, area = art.preview_polar(acc, n, cal, mixer)
     size = a.size
-    art.save_png(job["out"] + ".preview.png", art.polar_to_cartesian(rgb, r_in, r_out, size, a.view_mm))
+    hyb = meta.get("hybrid")
+    data_ring_mm = (
+        (hyb["data_r_in_mm"], hyb["data_r_out_mm"])
+        if hyb is not None and hyb.get("data_r_out_mm", 0.0) > hyb.get("data_r_in_mm", 0.0)
+        else None
+    )
+    meta_ring_mm = (
+        (hyb["meta_r_in_mm"], hyb["meta_r_out_mm"])
+        if (
+            hyb is not None
+            and hyb.get("data_ring") == "outer"
+            and hyb.get("meta_r_out_mm", 0.0) > hyb.get("meta_r_in_mm", 0.0)
+        )
+        else None
+    )
+    data_ring_side = hyb.get("data_ring", "inner") if hyb is not None else "inner"
+    art.save_png(
+        job["out"] + ".preview.png",
+        art.polar_to_cartesian(
+            rgb, r_in, r_out, size, a.view_mm,
+            data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=data_ring_side,
+        ),
+    )
     art.save_png(job["out"] + ".preview_polar.png", rgb.transpose(1, 0, 2))
     tgt = np.load(job["out"] + ".target.npy")
-    art.save_png(job["out"] + ".target.png", art.polar_to_cartesian(tgt, m["r_in_mm"], m["r_out_mm"], size, a.view_mm))
+    art.save_png(
+        job["out"] + ".target.png",
+        art.polar_to_cartesian(
+            tgt, m["r_in_mm"], m["r_out_mm"], size, a.view_mm,
+            data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm, data_ring=data_ring_side,
+        ),
+    )
     os.unlink(acc_path)
     # ---- report ----
     if meta.get("hybrid", {}).get("mode") == "udf":

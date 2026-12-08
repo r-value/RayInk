@@ -362,7 +362,35 @@ def preview_polar(acc, n, cal, mixer):
     return rgb, area
 
 
-def polar_to_cartesian(polar, r_in, r_out, size=1024, r_view=None, bg=(0.15, 0.15, 0.17)):
+DATA_RING_COLOR = (0.25, 0.32, 0.42)
+DATA_RING_EDGE = (0.43, 0.72, 1.0)
+
+
+def paint_reserved_ring(canvas, r, r0, r1, px_mm, side="inner", fill=DATA_RING_COLOR, edge=DATA_RING_EDGE):
+    """Paint a reserved data/metadata annulus `[r0, r1)` on a disc canvas with visible boundary rims.
+
+    Sub-pixel or narrow rings (< 2 px wide) are expanded away from the artwork annulus so they
+    remain clearly visible without overwriting any artwork pixels.
+    """
+    r0, r1 = float(r0), float(r1)
+    if r1 <= r0:
+        return
+    px_mm = float(px_mm)
+    min_w = 2.0 * px_mm
+    if r1 - r0 >= min_w:
+        canvas[(r >= r0) & (r < r1)] = fill
+        edge_mask = ((r >= r0) & (r < r0 + px_mm)) | ((r >= r1 - px_mm) & (r < r1))
+        canvas[edge_mask] = edge
+    else:
+        if side == "outer":
+            v0, v1 = r0, min(60.0, r0 + min_w)
+        else:
+            v0, v1 = max(7.5, r1 - min_w), r1
+        canvas[(r >= v0) & (r < v1)] = edge
+
+
+def polar_to_cartesian(polar, r_in, r_out, size=1024, r_view=None, bg=(0.15, 0.15, 0.17),
+                       data_ring_mm=None, meta_ring_mm=None, data_ring="inner"):
     nr, nt = polar.shape[:2]
     r_view = r_view or 60.0
     yy, xx = np.mgrid[0:size, 0:size]
@@ -376,6 +404,11 @@ def polar_to_cartesian(polar, r_in, r_out, size=1024, r_view=None, bg=(0.15, 0.1
     out = np.empty((size, size, 3))
     out[:] = bg
     out[ok] = polar[ri[ok], ti[ok]]
+    px_mm = 2.0 * float(r_view) / float(size)
+    if meta_ring_mm is not None:
+        paint_reserved_ring(out, r, meta_ring_mm[0], meta_ring_mm[1], px_mm, side="inner")
+    if data_ring_mm is not None:
+        paint_reserved_ring(out, r, data_ring_mm[0], data_ring_mm[1], px_mm, side=data_ring)
     hole = r < 7.5
     out[hole] = (0.0, 0.0, 0.0)
     return out
