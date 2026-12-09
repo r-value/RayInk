@@ -46,7 +46,11 @@ fn main() {
                 }
             }
             let st = gen::generate(&job, true);
-            println!("{}", serde_json::to_string_pretty(&st).unwrap());
+            if job.out == "-" {
+                eprintln!("RAYINK_STATS {}", serde_json::to_string(&st).unwrap());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+            }
         }
         "verify" => {
             let mut variants_every = 0u64;

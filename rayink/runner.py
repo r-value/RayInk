@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import numpy as np
 from .ref.bdconst import *
@@ -48,6 +49,36 @@ def generate(job, bis_suffix=False, fast=False, quiet=False):
     if fast:
         extra.append("--fast")
     return _run("gen", job, extra, quiet=quiet)
+
+
+def generate_stream(job, bis_suffix=False, fast=False):
+    """Stream raw 64 KiB user-data clusters directly to inherited stdout without creating an image file."""
+    ensure_built()
+    stream_job = dict(job, out="-")
+    extra = []
+    if bis_suffix:
+        extra.append("--bis-suffix")
+    if fast:
+        extra.append("--fast")
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(stream_job, f)
+        path = f.name
+    try:
+        proc = subprocess.Popen([BIN, "gen", path, *extra], stdout=None, stderr=subprocess.PIPE, text=True)
+        assert proc.stderr is not None
+        stats = None
+        for line in proc.stderr:
+            if line.startswith("RAYINK_STATS "):
+                stats = json.loads(line[len("RAYINK_STATS "):])
+            else:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+        rc = proc.wait()
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, [BIN, "gen", path, *extra])
+        return stats or {}
+    finally:
+        os.unlink(path)
 
 
 def generate_gpu(job, dll=None, batch=0, warmup=0, bis_suffix=False, quiet=False):

@@ -946,12 +946,24 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
     let (tx_io, rx_io) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>, Vec<u8>)>(2);
     let stats = std::thread::scope(|sc| {
         let h_io = sc.spawn(move || {
-            let mut img = OpenOptions::new().create(true).write(true).open(&job.out).expect("open output");
-            let mut states = std::fs::File::create(job.states_path()).expect("open states");
-            for (first, buf, sbuf) in rx_io {
-                img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
-                img.write_all(&buf).unwrap();
-                states.write_all(&sbuf).unwrap();
+            if job.out == "-" {
+                let stdout = std::io::stdout();
+                let mut out = std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
+                let mut expected = job.first_cluster;
+                for (first, buf, _sbuf) in rx_io {
+                    assert_eq!(first, expected, "out-of-order cluster during stdout stream");
+                    out.write_all(&buf).expect("write stdout");
+                    expected += (buf.len() / CLUSTER_USER) as u64;
+                }
+                out.flush().expect("flush stdout");
+            } else {
+                let mut img = OpenOptions::new().create(true).write(true).open(&job.out).expect("open output");
+                let mut states = std::fs::File::create(job.states_path()).expect("open states");
+                for (first, buf, sbuf) in rx_io {
+                    img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
+                    img.write_all(&buf).unwrap();
+                    states.write_all(&sbuf).unwrap();
+                }
             }
         });
         // One writer owns the true hand-over state and repairs mismatching candidates.

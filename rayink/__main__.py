@@ -173,6 +173,8 @@ def cmd_preview(a):
     geo, lba0, user = disc_setup(a)
     hybrid = None
     if a.data or a.base_iso:
+        if a.first_cluster:
+            raise SystemExit("--first-cluster cannot be combined with --data / --base-iso")
         hybrid = udf.plan_hybrid_layout(
             geo, lba0, user,
             data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
@@ -327,6 +329,18 @@ def cmd_preview(a):
 
 
 def cmd_generate(a):
+    if a.stream:
+        if a.gpu:
+            raise SystemExit("--stream is currently supported in CPU mode (combine with --fast for >250 MB/s)")
+        if a.data or a.base_iso:
+            raise SystemExit("--stream currently supports pure artwork jobs (no --data / --base-iso)")
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            return _cmd_generate_impl(a)
+    return _cmd_generate_impl(a)
+
+
+def _cmd_generate_impl(a):
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
@@ -338,6 +352,8 @@ def cmd_generate(a):
 
     hybrid = None
     if a.data or a.base_iso:
+        if a.first_cluster:
+            raise SystemExit("--first-cluster cannot be combined with --data / --base-iso")
         hybrid = udf.plan_hybrid_layout(
             geo, lba0, user,
             data_paths=a.data, base_iso=a.base_iso, data_ring=a.data_ring,
@@ -351,11 +367,16 @@ def cmd_generate(a):
         r_in = hybrid["art_r_in_mm"]
         r_out = hybrid["art_r_out_mm"]
     else:
-        # the picture can only start where the image starts: at LBA 0, which is not r0 when there is a spare area
-        first_cluster = 0
+        # the picture can only start where the image starts unless --first-cluster is explicitly requested
+        first_cluster = a.first_cluster
+        if first_cluster < 0 or first_cluster >= user:
+            raise SystemExit("--first-cluster must be in [0, %d)" % user)
         r_in = max(a.r_in, r_first) if a.r_in else r_first
         r_out = min(a.r_out, r_last) if a.r_out else r_last
-        clusters = min(a.clusters or art.clusters_for_radius(geo, r_out, lba0, user), user)
+        end_cluster = art.clusters_for_radius(geo, r_out, lba0, user)
+        if not a.clusters and end_cluster <= first_cluster:
+            raise SystemExit("--r-out (%.3f mm) ends at or before --first-cluster %d" % (r_out, first_cluster))
+        clusters = min(a.clusters or (end_cluster - first_cluster), user - first_cluster)
 
     _g, palette, lock, strategy, cal, mixer = setup(a)
 
@@ -450,11 +471,14 @@ def cmd_generate(a):
         clusters, first_cluster, clusters * 65536 / 2 ** 30,
         float(sp.radius_of_cluster(off + first_cluster)),
         float(sp.radius_of_cluster(off + first_cluster + clusters)), a.out))
-    if a.gpu:
+    if a.stream:
+        sys.stderr.flush()
+        st = runner.generate_stream(job, bis_suffix=a.bis_suffix, fast=a.fast)
+    elif a.gpu:
         st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup,
                                  bis_suffix=a.gpu_bis_suffix or a.bis_suffix)
     else:
-        st = runner.generate(job, bis_suffix=a.bis_suffix)
+        st = runner.generate(job, bis_suffix=a.bis_suffix, fast=a.fast)
     if hybrid is not None and hybrid["mode"] == "udf":
         u = udf.verify_udf_image(a.out)
         print("UDF 2.01 verified: label=%r, %d file(s), %d dir(s), %s (AVDP@256 + backup AVDP@%d OK)" % (
@@ -687,6 +711,7 @@ def add_artwork_args(p):
     p.add_argument("--fit-radius", type=float, default=None, help="disc radius that touches the image border")
     p.add_argument("--mirror", action="store_true")
     p.add_argument("--rotate", type=float, default=0.0, help="rotate the picture (turns)")
+    p.add_argument("--first-cluster", type=int, default=0, help="starting cluster offset (default: 0; useful for BD-RE partial overwrite)")
     p.add_argument("--clusters", type=int, default=0, help="number of clusters to write (default: up to r-out)")
     p.add_argument("--cell-um", type=float, default=50.0,
                    help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps (0 = native image resolution)")
@@ -751,6 +776,8 @@ def main(argv=None):
     add_artwork_args(g)
     g.add_argument("--fast", action="store_true",
                    help="CPU fast mode (~15x faster, ~4 min/25 GB on 16 threads, -0.18%% weighted diffraction efficiency, 0/16 variant diffs)")
+    g.add_argument("--stream", action="store_true",
+                   help="stream raw 64 KiB clusters directly to stdout without writing an image file (metadata saved under --out prefix; logs go to stderr)")
     g.add_argument("--bis-suffix", action="store_true",
                    help="enable opt-in split-layer suffix memo for fixed-BIS blocks (CPU or GPU)")
     g.add_argument("--gpu", action="store_true", help="use CUDA generator (gpugen + %s)" % default_gpugen_lib)
