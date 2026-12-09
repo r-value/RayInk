@@ -11,6 +11,8 @@ from .geometry import Spiral, zone_offset
 DEFAULT_WAVELENGTHS = (620.0, 535.0, 458.0)       # R, G, B primaries (nm); chosen for the default phase diversity
 DEFAULT_K = 0.60                                   # sin(theta_in) + sin(theta_out) along the track
 DEFAULT_DARK_PERIOD = 7.0                          # channel bits -> first order in the UV
+DEFAULT_MONO_WAVELENGTH = 555.0                    # peak photopic V(lambda) wavelength for bright monochrome grating
+DEFAULT_MONO_BLOCK_GROUP = 2                       # default tangential phase diversity group for mono (~10.3 um)
 DESIGNED_FRACTION = 431 * FRAME_CBS / RUB_CBS
 
 
@@ -39,6 +41,14 @@ def patterns_for(K, wavelengths=DEFAULT_WAVELENGTHS, dark_period=DEFAULT_DARK_PE
     # the dark pattern takes no part in the phase diversity: its line has to stay out of the visible band
     pal.append(dict(name="K", period_cb=float(dark_period), plain=True))
     return pal
+
+
+def mono_patterns_for(K, wavelength=DEFAULT_MONO_WAVELENGTH, dark_period=DEFAULT_DARK_PERIOD, cb_nm=CHANNEL_BIT_NM):
+    """Two-pattern bright/dark monochrome palette: [bright grating, UV dark pattern]."""
+    return [
+        dict(name="L%d" % round(wavelength), period_cb=float(wavelength) / (K * cb_nm)),
+        dict(name="K", period_cb=float(dark_period), plain=True),
+    ]
 
 
 def calibrate_palette(palette, K, geometry=None, lock=None, strategy=None, light="planck:6500",
@@ -85,6 +95,8 @@ def calibrate_palette(palette, K, geometry=None, lock=None, strategy=None, light
 
 
 def mixer_from_calibration(cal, light="planck:6500", gamma=1.0):
+    if len(cal) == 2:
+        return optics.MonoMixer(cal[0]["xyz"], dark_xyz=cal[1]["xyz"], light=light, gamma=gamma)
     prim = np.array([c["xyz"] for c in cal[:3]])
     dark = np.array(cal[3]["xyz"])
     return optics.Mixer(prim, dark_xyz=dark, light=light, gamma=gamma)
@@ -97,7 +109,8 @@ def polar_grid(nr, nt, r_in, r_out):
     return np.meshgrid(r, t, indexing="ij")
 
 
-def sample_image(img, nr, nt, r_in, r_out, r_fit=None, mirror=False, rotate_turns=0.0, background=(0, 0, 0)):
+def sample_image(img, nr, nt, r_in, r_out, r_fit=None, mirror=False, rotate_turns=0.0, background=(0, 0, 0),
+                 nearest=False):
     """Resample an sRGB image onto the polar grid of the disc (viewed from the data side:
     azimuth increases clockwise on screen).  r_fit = disc radius (mm) that touches the image
     border (default r_out)."""
@@ -109,6 +122,15 @@ def sample_image(img, nr, nt, r_in, r_out, r_fit=None, mirror=False, rotate_turn
     ang = 2 * np.pi * (T + rotate_turns)
     x = R * np.cos(ang) * (-1.0 if mirror else 1.0)
     y = R * np.sin(ang)
+    if nearest:
+        x0 = np.floor(w / 2.0 + x * scale).astype(int)
+        y0 = np.floor(h / 2.0 + y * scale).astype(int)
+        inside = (x0 >= 0) & (y0 >= 0) & (x0 < w) & (y0 < h)
+        x0c = np.clip(x0, 0, max(w - 1, 0))
+        y0c = np.clip(y0, 0, max(h - 1, 0))
+        v = im[y0c, x0c]
+        v[~inside] = np.asarray(background, dtype=np.float64)
+        return v
     px = w / 2.0 + x * scale - 0.5
     py = h / 2.0 + y * scale - 0.5
     x0 = np.floor(px).astype(int)
@@ -122,6 +144,64 @@ def sample_image(img, nr, nt, r_in, r_out, r_fit=None, mirror=False, rotate_turn
          + im[y0c + 1, x0c] * (1 - fx) * fy + im[y0c + 1, x0c + 1] * fx * fy)
     v[~inside] = np.asarray(background, dtype=np.float64)
     return v
+
+
+def otsu_threshold(gray_u8):
+    """Compute Otsu's optimal global threshold (0..255) for a uint8 grayscale array."""
+    hist = np.bincount(np.asarray(gray_u8, dtype=np.uint8).ravel(), minlength=256).astype(np.float64)
+    total = hist.sum()
+    if total <= 0:
+        return 128
+    bins = np.arange(256, dtype=np.float64)
+    sum_all = float((hist * bins).sum())
+    w_bg = 0.0
+    sum_bg = 0.0
+    best_var = -1.0
+    best_t = 128
+    for t in range(256):
+        w_bg += hist[t]
+        if w_bg <= 0.0:
+            continue
+        w_fg = total - w_bg
+        if w_fg <= 0.0:
+            break
+        sum_bg += t * hist[t]
+        m_bg = sum_bg / w_bg
+        m_fg = (sum_all - sum_bg) / w_fg
+        var = w_bg * w_fg * (m_bg - m_fg) ** 2
+        if var > best_var:
+            best_var = var
+            best_t = t + 1 if t < 255 else 255
+    return int(best_t)
+
+
+def binarize_image(img, method="threshold", threshold=128, invert=False):
+    """Convert a PIL image to a boolean 2D mask (True = bright grating, False = dark).
+
+    Native 1-bit images (`mode == "1"`) pass through without re-thresholding;
+    grayscale/colour images use `method` in {"threshold", "otsu", "floyd-steinberg"}.
+    """
+    if img.mode == "1":
+        bits = np.asarray(img, dtype=bool)
+    else:
+        im_l = img.convert("L")
+        if method == "threshold":
+            bits = np.asarray(im_l, dtype=np.uint8) >= int(threshold)
+        elif method == "otsu":
+            gray = np.asarray(im_l, dtype=np.uint8)
+            bits = gray >= otsu_threshold(gray)
+        elif method == "floyd-steinberg":
+            bits = np.asarray(im_l.convert("1", dither=Image.Dither.FLOYDSTEINBERG), dtype=bool)
+        else:
+            raise ValueError("unknown binary method: %s" % method)
+    if invert:
+        bits = ~bits
+    return bits
+
+
+def pack_bits(bits_2d):
+    """Pack a 2D boolean array MSB-first into bytes matching Rust `CartesianBit` / `PolarBit`."""
+    return np.packbits(np.asarray(bits_2d, dtype=np.uint8).ravel(), bitorder="big").tobytes()
 
 
 def fractions_to_weights(frac):
@@ -298,16 +378,25 @@ def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, l
 def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters, lba0_psn=DATA_ZONE_FIRST_PSN,
                        r_fit=None, mirror=False, rotate_turns=0.0, cell_um=0.0, stripe_tracks=0, lock=None,
                        strategy=None, link="continuous", first_cluster=0, threads=0, gate_um=0.0, phase=None,
-                       color_blocks=0, dither_cells=0, finish_mode="auto", finish_chain=0, batch_clusters=0):
+                       color_blocks=0, dither_cells=0, finish_mode="auto", finish_chain=0, batch_clusters=0,
+                       binary=False, binary_method="threshold", threshold=128, invert=False):
     """Write a Cartesian mixture map `<out>.map` directly from `img` (chunked for low RAM)
-    and return `(job, (w, h))`.
+    and return `(job, (w, h), im_used)`.
+
+    For 4-pattern colour jobs, writes `kind="cartesian"` (`h * w * K` bytes).
+    For 2-pattern monochrome jobs (`len(palette) == 2`):
+      - `binary=False`: writes compact 1-byte/px `kind="cartesian-u8"` (`h * w` bytes).
+      - `binary=True`: writes 1-bit packed `kind="cartesian-bit"` (`ceil(h * w / 8)` bytes,
+        nearest-neighbour direct lookup with zero interpolation or internal dithering).
 
     If `cell_um > 0` and the source image is finer than `cell_um` on the disc, it is
-    downsampled with Lanczos to match `cell_um` (preventing aliasing and bounding map size).
-    Pass `cell_um=0` to keep the source image's native resolution without resizing; smaller
-    images are never upscaled (Rust bilinearly interpolates directly from the image pixels)."""
+    downsampled (Lanczos, or Nearest for native 1-bit images) to match `cell_um`.
+    Pass `cell_um=0` to keep the source image's native resolution without resizing."""
     r_fit = float(r_fit or r_out)
-    im = img.convert("RGB")
+    is_mono = len(palette) == 2
+    if binary and not is_mono:
+        raise ValueError("binary mode requires a 2-pattern monochrome palette")
+    im = img if (binary and img.mode == "1") else img.convert("RGB")
     w, h = im.size
     if cell_um and cell_um > 0:
         max_short = int(round(2.0 * r_fit * 1000.0 / float(cell_um)))
@@ -316,17 +405,41 @@ def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters
             scale = max_short / float(short)
             w = max(2, int(round(w * scale)))
             h = max(2, int(round(h * scale)))
-            im = im.resize((w, h), Image.Resampling.LANCZOS)
-    arr = np.asarray(im, dtype=np.uint8)
-    with open(out + ".map", "wb") as f:
-        for y0 in range(0, h, 256):
-            y1 = min(y0 + 256, h)
-            strip = arr[y0:y1].astype(np.float64) / 255.0
-            frac = mixer.fractions(strip)
-            f.write(fractions_to_weights(frac).tobytes())
+            resamp = Image.Resampling.NEAREST if im.mode == "1" else Image.Resampling.LANCZOS
+            im = im.resize((w, h), resamp)
+
+    if binary:
+        bits = binarize_image(im, method=binary_method, threshold=threshold, invert=invert)
+        with open(out + ".map", "wb") as f:
+            f.write(pack_bits(bits))
+        map_kind = "cartesian-bit"
+        im = Image.fromarray(bits.astype(np.uint8) * 255, mode="L")
+    elif is_mono:
+        if invert:
+            arr_inv = 255 - np.asarray(im, dtype=np.uint8)
+            im = Image.fromarray(arr_inv, mode="RGB")
+        arr = np.asarray(im, dtype=np.uint8)
+        with open(out + ".map", "wb") as f:
+            for y0 in range(0, h, 256):
+                y1 = min(y0 + 256, h)
+                strip = arr[y0:y1].astype(np.float64) / 255.0
+                frac = mixer.fractions(strip)
+                u8 = np.clip(np.floor(frac[..., 0] * 255.0 + 0.5), 0, 255).astype(np.uint8)
+                f.write(u8.tobytes())
+        map_kind = "cartesian-u8"
+    else:
+        arr = np.asarray(im, dtype=np.uint8)
+        with open(out + ".map", "wb") as f:
+            for y0 in range(0, h, 256):
+                y1 = min(y0 + 256, h)
+                strip = arr[y0:y1].astype(np.float64) / 255.0
+                frac = mixer.fractions(strip)
+                f.write(fractions_to_weights(frac).tobytes())
+        map_kind = "cartesian"
+
     job = dict(geometry=geometry, lba0_psn=lba0_psn, first_cluster=first_cluster, clusters=clusters, palette=palette,
                phase=phase or dict(zone_um=50.0),
-               map=dict(path=out + ".map", kind="cartesian", w=w, h=h, r_in_mm=r_in, r_out_mm=r_out,
+               map=dict(path=out + ".map", kind=map_kind, w=w, h=h, r_in_mm=r_in, r_out_mm=r_out,
                         r_fit_mm=r_fit, mirror=bool(mirror), rotate_turns=float(rotate_turns)),
                fallback=len(palette) - 1, lock=lock or default_lock(), link=link, stripe_tracks=stripe_tracks,
                gate_um=gate_um, out=out, threads=threads)
@@ -356,7 +469,8 @@ def preview_polar(acc, n, cal, mixer):
     with np.errstate(divide="ignore", invalid="ignore"):
         pw = np.abs(acc) ** 2 / (n * ntot[..., None])
     pw = np.nan_to_num(pw)
-    area = np.stack([pw[..., k] / cal[k]["amp_all"] ** 2 for k in range(3)], axis=-1)
+    n_prim = len(cal) - 1
+    area = np.stack([pw[..., k] / max(cal[k]["amp_all"] ** 2, 1e-18) for k in range(n_prim)], axis=-1)
     rgb = mixer.render(area)
     rgb[ntot == 0] = 0.0
     return rgb, area

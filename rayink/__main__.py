@@ -40,8 +40,8 @@ def add_common(ap):
     ph.add_argument("--block-jitter", type=float, default=1.0,
                     help="random phase per group of DC blocks (cycles): fine-grained phase diversity, the picture stays "
                          "smooth under a point-like source at the price of wider spectral lines; 0 = off")
-    ph.add_argument("--block-group", type=int, default=4, help="DC blocks (5.1 um each) per phase group: larger = purer "
-                    "colours, more grain (default: 4)")
+    ph.add_argument("--block-group", type=int, default=None, help="DC blocks (5.1 um each) per phase group: larger = purer "
+                    "colours, more grain (default: 4 colour, 2 --mono)")
     adv = ap.add_argument_group("advanced / experimental phase options")
     adv.add_argument("--radial", choices=["aligned", "free", "track"], default="free",
                      help="free (default): every pattern runs on along the spiral; track: phase restarts every revolution; "
@@ -52,6 +52,10 @@ def add_common(ap):
     adv.add_argument("--track-jitter", type=float, default=0.0, help="random phase per track (cycles); speckles under a small light source")
     adv.add_argument("--frame-jitter", type=float, default=0.0, help="random phase per frame (144 um) (cycles)")
     v = ap.add_argument_group("viewing geometry / palette")
+    v.add_argument("--mono", action="store_true",
+                   help="monochrome bright/dark diffraction mode (2 patterns: bright grating + UV dark; higher brightness, contrast, and resolution)")
+    v.add_argument("--mono-wavelength", type=float, default=art.DEFAULT_MONO_WAVELENGTH,
+                   help="bright grating wavelength (nm) in --mono mode (default: 555)")
     v.add_argument("--K", type=float, default=art.DEFAULT_K, help="sin(theta_in)+sin(theta_out) along the track")
     v.add_argument("--wavelengths", default=",".join(str(int(w)) for w in art.DEFAULT_WAVELENGTHS), help="R,G,B primaries in nm")
     v.add_argument("--dark-period", type=float, default=art.DEFAULT_DARK_PERIOD, help="period (channel bits) of the dark pattern")
@@ -87,6 +91,25 @@ def disc_setup(a):
     return geo, lba0, user
 
 
+def _resolve_args(a):
+    """Apply mode-aware defaults for --mono and --binary."""
+    if getattr(a, "binary", False):
+        a.mono = True
+    if getattr(a, "block_group", None) is None:
+        a.block_group = art.DEFAULT_MONO_BLOCK_GROUP if getattr(a, "mono", False) else 4
+    if hasattr(a, "color_blocks") and a.color_blocks is None:
+        a.color_blocks = 1 if getattr(a, "mono", False) else 0
+    if hasattr(a, "cell_um") and a.cell_um is None:
+        if getattr(a, "binary", False):
+            a.cell_um = 0.0
+        elif getattr(a, "mono", False):
+            a.cell_um = 10.0
+        else:
+            a.cell_um = 50.0
+    if hasattr(a, "threshold") and not (0 <= int(a.threshold) <= 255):
+        raise SystemExit("--threshold must be in 0..255")
+
+
 def phase_model(a):
     ph = dict(zone_um=a.zone_um)
     if a.radial != "aligned":
@@ -103,8 +126,11 @@ def phase_model(a):
 
 def setup(a):
     geo, lba0, user = disc_setup(a)
-    wl = tuple(float(x) for x in a.wavelengths.split(","))
-    palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
+    if getattr(a, "mono", False):
+        palette = art.mono_patterns_for(a.K, a.mono_wavelength, a.dark_period, a.cb)
+    else:
+        wl = tuple(float(x) for x in a.wavelengths.split(","))
+        palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
     if getattr(a, "fast", False):
         snapped = bool(a.block_jitter > 0 and a.radial == "free")
         lock = art.fast_lock(g_m=a.gm, snapped=snapped)
@@ -126,6 +152,10 @@ def print_palette(cal, mixer, K):
         print("  %-5s  %8.3f   %8.1f   %.4f    %.3f      %.4f          %-14s      (%.3f, %.3f)" % (
             c["name"], c["period_cb"], c["wavelength_nm"], c["amp_designed"], c["amp_designed"] / two_over_pi,
             c["eff_vs_binary_bound"], rob, *optics.xy(np.array(c["xyz"]))))
+    if getattr(mixer, "is_mono", False):
+        contrast = mixer.contrast()
+        print("monochrome luminance contrast bright : dark pattern = %.1f : 1" % contrast)
+        return 1.0, contrast
     cov, pr = mixer.gamut_coverage()
     w = mixer.fractions(np.array([1.0, 1.0, 1.0]))
     P = np.array([c["xyz"] for c in cal])
@@ -137,6 +167,7 @@ def print_palette(cal, mixer, K):
 
 
 def cmd_palette(a):
+    _resolve_args(a)
     _geo, palette, lock, strategy, cal, mixer = setup(a)
     print("viewing factor K = %.3f   (e.g. light at %.1f deg from the normal, viewed along the normal)" % (a.K, np.degrees(np.arcsin(min(1, a.K)))))
     print_palette(cal, mixer, a.K)
@@ -146,8 +177,11 @@ def cmd_palette(a):
 
 
 def _load_preview_palette(a, geo):
-    wl = tuple(float(x) for x in a.wavelengths.split(","))
-    palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
+    if getattr(a, "mono", False):
+        palette = art.mono_patterns_for(a.K, a.mono_wavelength, a.dark_period, a.cb)
+    else:
+        wl = tuple(float(x) for x in a.wavelengths.split(","))
+        palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
     phase = phase_model(a)
     if a.profile:
         P, prof = profile.load_profile(a.profile)
@@ -170,6 +204,7 @@ def _save_preview_png(path, rgb):
 
 
 def cmd_preview(a):
+    _resolve_args(a)
     geo, lba0, user = disc_setup(a)
     hybrid = None
     if a.data or a.base_iso:
@@ -189,12 +224,13 @@ def cmd_preview(a):
         img = Image.open(a.image)
         img_size = img.size
 
+    bytes_per_px = 0.125 if a.binary else (1.0 if a.mono else 4.0)
     info = preview.plan_layout(
         geo, lba0, user,
         r_in=a.r_in, r_out=a.r_out, clusters=a.clusters, media=a.media,
         color_blocks=a.color_blocks, cell_um=a.cell_um, nt=a.nt,
         stripe_tracks=a.stripe_tracks, img_size=img_size, r_fit=a.fit_radius,
-        source_kind=source_kind, hybrid_plan=hybrid,
+        source_kind=source_kind, hybrid_plan=hybrid, bytes_per_px=bytes_per_px,
     )
 
     if source_kind == "image":
@@ -202,6 +238,8 @@ def cmd_preview(a):
             img, a.size, info["r_in_mm"], info["r_out_mm"],
             r_fit=info["r_fit_mm"], mirror=a.mirror, rotate_turns=a.rotate,
             cell_um=a.cell_um, view_mm=a.view_mm,
+            mono=a.mono, binary=a.binary, binary_method=a.binary_method,
+            threshold=a.threshold, invert=a.invert,
         )
     else:
         target_rgb, active, covered = preview.sample_disc_testcard(
@@ -224,10 +262,15 @@ def cmd_preview(a):
         data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm,
     )
 
-    cov, _ = mixer.gamut_coverage()
-    w_white = mixer.fractions(np.array([1.0, 1.0, 1.0]))
-    white_y = float((w_white[:3] @ mixer.P + w_white[3] * mixer.dark)[1])
-    contrast = white_y / max(float(mixer.dark[1]), 1e-18)
+    is_mono = getattr(mixer, "is_mono", False)
+    if is_mono:
+        cov = 1.0
+        contrast = mixer.contrast()
+    else:
+        cov, _ = mixer.gamut_coverage()
+        w_white = mixer.fractions(np.array([1.0, 1.0, 1.0]))
+        white_y = float((w_white[:3] @ mixer.P + w_white[3] * mixer.dark)[1])
+        contrast = white_y / max(float(mixer.dark[1]), 1e-18)
 
     show_overlay = a.overlay
     target_panel = preview.draw_overlays(res["target"], info, view_mm=a.view_mm) if (show_overlay is not False) else res["target"]
@@ -248,20 +291,32 @@ def cmd_preview(a):
                 hybrid["data_ring"], udf.format_size(hybrid["data_bytes"]),
                 hybrid["data_r_in_mm"], hybrid["data_r_out_mm"],
             )
-            sub_fmt = "%s  art r=%.2f..%.2f mm  %d art cl (%.2f GiB total, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
+        if is_mono:
+            mode_tag = "binary" if a.binary else "mono"
+            if hybrid is not None:
+                sub_fmt = "%s [%s]  art r=%.2f..%.2f mm  %d art cl (%.2f GiB total, ~%.0f min @16t)%s  contrast %.1f:1"
+            else:
+                sub_fmt = "%s [%s]  art r=%.2f..%.2f mm  %d cl (%.2f GiB, ~%.0f min @16t)%s  contrast %.1f:1"
+            sub = sub_fmt % (
+                a.media.upper(), mode_tag, info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
+                info["est_minutes_16t"], data_tag, contrast,
+            )
         else:
-            sub_fmt = "%s  art r=%.2f..%.2f mm  %d cl (%.2f GiB, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
-        sub = sub_fmt % (
-            a.media.upper(), info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
-            info["est_minutes_16t"], data_tag, 100.0 * cov, res["stats"]["out_of_gamut_pct"],
-        )
+            if hybrid is not None:
+                sub_fmt = "%s  art r=%.2f..%.2f mm  %d art cl (%.2f GiB total, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
+            else:
+                sub_fmt = "%s  art r=%.2f..%.2f mm  %d cl (%.2f GiB, ~%.0f min @16t)%s  gamut %.1f%%  OOG %.1f%%"
+            sub = sub_fmt % (
+                a.media.upper(), info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
+                info["est_minutes_16t"], data_tag, 100.0 * cov, res["stats"]["out_of_gamut_pct"],
+            )
         out_img = preview.make_contact_sheet(
             [target_panel, predict_panel, view_panel, gamut_panel],
             [
                 "Target + Physical Guides",
                 "Palette Prediction (%s)" % pal_kind,
                 "Viewing Angle (%.0f deg, K=%.2f)" % (a.view_deg, K_eff),
-                "Gamut Clipping (intensity ~ sRGB delta) & Uncovered",
+                "Coverage & Contrast" if is_mono else "Gamut Clipping (intensity ~ sRGB delta) & Uncovered",
             ],
             subtitle=sub,
         )
@@ -281,6 +336,8 @@ def cmd_preview(a):
     report = dict(
         layout=info,
         palette_mode=pal_kind,
+        mono=bool(a.mono),
+        binary=bool(a.binary),
         K=K_eff,
         light=light,
         gamut_coverage=float(cov),
@@ -315,17 +372,24 @@ def cmd_preview(a):
         print("cartesian map  : %dx%d -> %dx%d (%.1f um/px, %.1f MiB), r_fit=%.2f mm, dither_cells=%d, color_blocks=%d" % (
             *info["src_size"], *info["map_size"], info["eff_um"], info["map_mib"],
             info["r_fit_mm"], info["dither_cells"], info["color_blocks"]))
-    print("palette / color: gamut %.1f%% sRGB, contrast %.1f:1, mean/p95 sRGB err %.3f / %.3f" % (
-        100.0 * cov, contrast, res["stats"]["mean_abs_err_srgb"], res["stats"]["p95_abs_err_srgb"]))
-    print("coverage / OOG : uncovered %.2f%%, out-of-gamut %.2f%% (max clip %.3f), mean area R %.3f G %.3f B %.3f K %.3f" % (
-        res["stats"]["uncovered_pct"], res["stats"]["out_of_gamut_pct"], res["stats"]["max_gamut_clip_srgb"],
-        *res["stats"]["mean_area_fractions"]))
+    if is_mono:
+        print("palette / mono : contrast %.1f:1, mean/p95 sRGB err %.3f / %.3f" % (
+            contrast, res["stats"]["mean_abs_err_srgb"], res["stats"]["p95_abs_err_srgb"]))
+        print("coverage       : uncovered %.2f%%, mean area L %.3f K %.3f" % (
+            res["stats"]["uncovered_pct"], *res["stats"]["mean_area_fractions"]))
+    else:
+        print("palette / color: gamut %.1f%% sRGB, contrast %.1f:1, mean/p95 sRGB err %.3f / %.3f" % (
+            100.0 * cov, contrast, res["stats"]["mean_abs_err_srgb"], res["stats"]["p95_abs_err_srgb"]))
+        print("coverage / OOG : uncovered %.2f%%, out-of-gamut %.2f%% (max clip %.3f), mean area R %.3f G %.3f B %.3f K %.3f" % (
+            res["stats"]["uncovered_pct"], res["stats"]["out_of_gamut_pct"], res["stats"]["max_gamut_clip_srgb"],
+            *res["stats"]["mean_area_fractions"]))
     for w in info["warnings"]:
         print("WARNING: %s" % w)
     print("saved: %s" % ", ".join(saved))
 
 
 def cmd_generate(a):
+    _resolve_args(a)
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
@@ -376,14 +440,16 @@ def cmd_generate(a):
             first_cluster=first_cluster, threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
             color_blocks=a.color_blocks, dither_cells=dither_cells,
             finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
+            binary=a.binary, binary_method=a.binary_method, threshold=a.threshold, invert=a.invert,
         )
         # lightweight polar target for `verify` comparison previews
         nr_t = min(max(int(np.ceil((r_out - r_in) / 0.1)), 64), 1024)
         nt_t = 1024
-        srgb = art.sample_image(im_used, nr_t, nt_t, r_in, r_out, r_fit, a.mirror, a.rotate)
+        srgb = art.sample_image(im_used, nr_t, nt_t, r_in, r_out, r_fit, a.mirror, a.rotate, nearest=a.binary)
         eff_um = 2.0 * r_fit * 1000.0 / min(mw, mh)
+        bytes_per_px = 0.125 if a.binary else (1.0 if a.mono else len(palette))
         print("cartesian map: %d x %d (%.1f um/px, %.1f MiB), dither_cells=%d, color_blocks=%d" % (
-            mw, mh, eff_um, mw * mh * len(palette) / 2 ** 20, dither_cells, a.color_blocks))
+            mw, mh, eff_um, mw * mh * bytes_per_px / 2 ** 20, dither_cells, a.color_blocks))
     else:
         # Radial grid of the mixture map.  In stripe mode the grid must start at r0:
         # core/src/gen.rs looks a row up from the absolute track number
@@ -426,7 +492,7 @@ def cmd_generate(a):
                            gate_um=a.gate_um, phase=phase_model(a),
                            color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
                            finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters)
-    meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um)
+    meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um, mono=bool(a.mono), binary=bool(a.binary))
     if hybrid is not None:
         meta["hybrid"] = udf.public_plan_summary(hybrid)
     with open(a.out + ".meta.json", "w", encoding="utf-8") as f:
@@ -481,16 +547,33 @@ def _card_finish(a, info):
 
 def cmd_card(a):
     from . import card
+    if a.kind == "mono":
+        a.mono = True
+    _resolve_args(a)
     geo, lba0, user = disc_setup(a)
     wl = tuple(float(x) for x in a.wavelengths.split(","))
     d = geometry.describe(geo, lba0, user)
     print("%s: LBA 0 = PSN 0x%06X at r = %.4f mm, user area %d clusters up to r = %.4f mm" % (a.media, lba0, d["r_lba0_mm"], user, d["r_end_mm"]))
-    bands = card.red_bands(K=a.K, wavelengths=wl, runs=a.runs) if a.kind == "red" else None
+    if getattr(a, "fast", False):
+        lock = art.fast_lock(g_m=a.gm, snapped=True)
+    else:
+        lock = dict(g_m=a.gm, beam_in=5.0)
+    palette = None
+    if a.kind == "red":
+        bands = card.red_bands(K=a.K, wavelengths=wl, runs=a.runs)
+    elif a.kind == "mono":
+        palette = art.mono_patterns_for(a.K, a.mono_wavelength, a.dark_period, a.cb)
+        bands = card.mono_bands(
+            K=a.K, wavelength=a.mono_wavelength, dark_period=a.dark_period, cb_nm=a.cb,
+            geo=geo, lba0_psn=lba0, user_clusters=user, r_in=a.r_in or None, r_out=a.r_out or None, scale=a.scale,
+        )
+    else:
+        bands = None
     info = card.build(a.out, geo, lba0, user, K=a.K, wavelengths=wl, dark_period=a.dark_period, light=a.light,
-                      lock=dict(g_m=a.gm, beam_in=5.0), workdir=a.workdir, bands=bands, r_in=a.r_in or None,
+                      lock=lock, workdir=a.workdir, bands=bands, r_in=a.r_in or None,
                       r_out=a.r_out or None, threads=a.threads, verify=not a.no_verify, scale=a.scale,
                       layout_only=a.layout_only, finish_mode=a.finish_mode, finish_chain=a.finish_chain,
-                      batch_clusters=a.batch_clusters)
+                      batch_clusters=a.batch_clusters, palette=palette, fast=getattr(a, "fast", False))
     _card_finish(a, info)
 
 
@@ -591,8 +674,9 @@ def cmd_verify(a):
     # colour error of the preview against the request, where the map is covered
     ok = n.sum(axis=-1) > 0
     if ok.any():
+        n_prim = len(cal) - 1
         lin_t = optics.srgb_to_linear(tgt.astype(np.float64))
-        fr = mixer.fractions(tgt.astype(np.float64))[..., :3]
+        fr = mixer.fractions(tgt.astype(np.float64))[..., :n_prim]
         if nr > tgt.shape[0] or nt > tgt.shape[1]:
             # preview grid is finer than `.target.npy`: pull from `tgt` instead of scattering (which leaves zero holes)
             pr = r_in + (np.arange(nr) + 0.5) / nr * (r_out - r_in)
@@ -618,7 +702,7 @@ def cmd_verify(a):
             # what the palette can show at best for this request (black level lifted by the haze)
             # (the mixture is linear in area, so average area fractions.  With colour stripes the
             #  generator uses ONE map row per radial pixel cell: the row at the cell centre.)
-            acc_f = np.zeros((nr, nt, 3)); cnt_f = np.zeros((nr, nt, 1))
+            acc_f = np.zeros((nr, nt, n_prim)); cnt_f = np.zeros((nr, nt, 1))
             if stripe_um > 0:
                 ncell = int(round((r_out - r_in) * 1000 / stripe_um))
                 rc = r_in + (np.arange(ncell) + 0.5) * stripe_um / 1000
@@ -659,12 +743,22 @@ def add_artwork_args(p):
     p.add_argument("--mirror", action="store_true")
     p.add_argument("--rotate", type=float, default=0.0, help="rotate the picture (turns)")
     p.add_argument("--clusters", type=int, default=0, help="number of clusters to write (default: up to r-out)")
-    p.add_argument("--cell-um", type=float, default=50.0,
-                   help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps (0 = native image resolution)")
+    p.add_argument("--cell-um", type=float, default=None,
+                   help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps "
+                        "(0 = native image resolution; default: 50 colour, 10 --mono, 0 --binary)")
     p.add_argument("--nt", type=int, default=4096, help="angular resolution of the mixture map")
-    p.add_argument("--color-blocks", type=int, default=0,
-                   help="DC blocks (5.14 um each) per colour cell along the track; 0 = whole frame (144 um), "
-                        "4 = ~20.6 um (aligned with default --block-group 4)")
+    p.add_argument("--color-blocks", type=int, default=None,
+                   help="DC blocks (5.14 um each) per colour/brightness cell along the track; 0 = whole frame (144 um), "
+                        "1 = 5.14 um (default for --mono), 4 = ~20.6 um")
+    bin_g = p.add_argument_group("monochrome binary options (extreme resolution)")
+    bin_g.add_argument("--binary", action="store_true",
+                       help="extreme-resolution 1-bit binary mode (implies --mono, --cell-um 0, --color-blocks 1, nearest-neighbour lookup)")
+    bin_g.add_argument("--binary-method", choices=["threshold", "otsu", "floyd-steinberg"], default="threshold",
+                       help="how non-1-bit images are converted in --binary mode (default: threshold)")
+    bin_g.add_argument("--threshold", type=int, default=128,
+                       help="0..255 brightness cutoff for --binary --binary-method threshold (default: 128)")
+    bin_g.add_argument("--invert", action="store_true",
+                       help="invert bright and dark in --mono / --binary mode")
     p_adv = p.add_argument_group("advanced / experimental layout options")
     p_adv.add_argument("--stripe-tracks", type=int, default=0,
                        help="0 = mix colours track by track (dither, default); n > 0 = contiguous colour stripes inside radial pixels of "
@@ -734,14 +828,15 @@ def main(argv=None):
     c = sub.add_parser("card", help="ring test card: modes, drive models and index rings side by side")
     add_common(c)
     c.add_argument("--out", required=True)
-    c.add_argument("--kind", choices=["default", "red"], default="default",
-                   help="default: full diagnostic ring card; red: pure-red phase-cell ladder (block_group sweep)")
+    c.add_argument("--kind", choices=["default", "red", "mono"], default="default",
+                   help="default: full diagnostic ring card; red: pure-red phase-cell ladder; mono: monochrome optical + resolution test card")
     c.add_argument("--runs", type=int, default=2, help="with --kind red: how often the ladder is repeated at other radii")
     c.add_argument("--r-in", type=float, default=0.0, help="inner radius of the card (mm), default: the radius of LBA 0")
     c.add_argument("--r-out", type=float, default=0.0, help="outer radius of the card (mm), default: the end of the user area")
     c.add_argument("--no-verify", action="store_true", help="skip the simulated-burn check of every band")
     c.add_argument("--scale", type=float, default=1.0, help="multiply all band widths (0.5: half the radial extent and about 40 %% of the data)")
     c.add_argument("--layout-only", action="store_true", help="plan the card, write .card.json / .card.md / .legend.png; generate no image")
+    c.add_argument("--fast", action="store_true", help="use CPU fast mode lock preset when generating the card")
     c.set_defaults(fn=cmd_card)
     q = sub.add_parser("calchart", help="colour-calibration chart: patches of known area fraction, to fit the primary colours from a photo")
     add_common(q)

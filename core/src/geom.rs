@@ -180,10 +180,15 @@ pub struct Pattern {
     pub plain: bool,
 }
 
+fn d_zone_um() -> f64 {
+    50.0
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct PhaseModel {
     /// radial width (um) of the zones inside which the number of grating lines
     /// per revolution is constant (lines are exactly radial inside a zone)
+    #[serde(default = "d_zone_um")]
     pub zone_um: f64,
     /// "aligned" (default): an integer number of lines per revolution inside every zone, i.e. the
     /// lines of neighbouring tracks coincide -- if the geometry given to the generator is exact.
@@ -319,8 +324,11 @@ pub fn frame_block_phases(pm: &PhaseModel, pat: &Pattern, x0: f64, p0: f64, dp: 
 
 /// Spatial layout of a mixture map.
 pub enum MapLayout {
-    Polar { nr: usize, nt: usize },
+    Polar { nr: usize, nt: usize, repeat: u32 },
+    PolarBit { nr: usize, nt: usize, repeat: u32 },
     Cartesian { w: usize, h: usize, r_fit: f64, mirror: bool, rotate_turns: f64 },
+    CartesianU8 { w: usize, h: usize, r_fit: f64, mirror: bool, rotate_turns: f64 },
+    CartesianBit { w: usize, h: usize, r_fit: f64, mirror: bool, rotate_turns: f64 },
 }
 
 /// Mixture map: weights (u8) of every palette entry on a polar or Cartesian grid.
@@ -353,13 +361,80 @@ impl MixMap {
         debug_assert!(self.k <= 16);
         let mut wbuf = [0.0f64; 16];
         match self.layout {
-            MapLayout::Polar { nr, nt } => {
+            MapLayout::Polar { nr, nt, repeat } => {
                 let ri = ((((r - self.r_in) / (self.r_out - self.r_in)) * nr as f64) as usize).min(nr - 1);
-                let ti = ((az.rem_euclid(1.0)) * nt as f64) as usize % nt;
+                let az_w = if repeat > 1 { (az.rem_euclid(1.0) * repeat as f64).fract() } else { az.rem_euclid(1.0) };
+                let ti = (az_w * nt as f64) as usize % nt;
                 let slice = &self.data[(ri * nt + ti) * self.k..][..self.k];
                 for i in 0..self.k {
                     wbuf[i] = slice[i] as f64;
                 }
+            }
+            MapLayout::PolarBit { nr, nt, repeat } => {
+                let ri = ((((r - self.r_in) / (self.r_out - self.r_in)) * nr as f64) as usize).min(nr - 1);
+                let az_w = if repeat > 1 { (az.rem_euclid(1.0) * repeat as f64).fract() } else { az.rem_euclid(1.0) };
+                let ti = (az_w * nt as f64) as usize % nt;
+                let idx = ri * nt + ti;
+                let bit = (self.data[idx >> 3] >> (7 - (idx & 7))) & 1;
+                return if bit != 0 { 0 } else { 1 };
+            }
+            MapLayout::CartesianBit { w, h, r_fit, mirror, rotate_turns } => {
+                if w == 0 || h == 0 || r_fit <= 0.0 {
+                    return self.fallback;
+                }
+                let scale = (w.min(h) as f64) * 0.5 / r_fit;
+                let ang = std::f64::consts::TAU * (az + rotate_turns);
+                let (sin_a, cos_a) = ang.sin_cos();
+                let x = r * cos_a * if mirror { -1.0 } else { 1.0 };
+                let y = r * sin_a;
+                let px = (w as f64 * 0.5 + x * scale).floor() as isize;
+                let py = (h as f64 * 0.5 + y * scale).floor() as isize;
+                if px < 0 || py < 0 || px >= w as isize || py >= h as isize {
+                    return self.fallback;
+                }
+                let idx = py as usize * w + px as usize;
+                let bit = (self.data[idx >> 3] >> (7 - (idx & 7))) & 1;
+                return if bit != 0 { 0 } else { 1 };
+            }
+            MapLayout::CartesianU8 { w, h, r_fit, mirror, rotate_turns } => {
+                if w == 0 || h == 0 || r_fit <= 0.0 {
+                    return self.fallback;
+                }
+                let scale = (w.min(h) as f64) * 0.5 / r_fit;
+                let ang = std::f64::consts::TAU * (az + rotate_turns);
+                let (sin_a, cos_a) = ang.sin_cos();
+                let x = r * cos_a * if mirror { -1.0 } else { 1.0 };
+                let y = r * sin_a;
+                let px = w as f64 * 0.5 + x * scale - 0.5;
+                let py = h as f64 * 0.5 + y * scale - 0.5;
+                let bright_w = if w < 2 || h < 2 {
+                    if px < -0.5 || py < -0.5 || px >= w as f64 - 0.5 || py >= h as f64 - 0.5 {
+                        return self.fallback;
+                    }
+                    self.data[0] as f64
+                } else {
+                    if px < 0.0 || py < 0.0 || px >= (w - 1) as f64 || py >= (h - 1) as f64 {
+                        return self.fallback;
+                    }
+                    let x0 = px.floor() as usize;
+                    let y0 = py.floor() as usize;
+                    let fx = px - x0 as f64;
+                    let fy = py - y0 as f64;
+                    let c00 = (1.0 - fx) * (1.0 - fy);
+                    let c10 = fx * (1.0 - fy);
+                    let c01 = (1.0 - fx) * fy;
+                    let c11 = fx * fy;
+                    let o00 = y0 * w + x0;
+                    let o10 = o00 + 1;
+                    let o01 = (y0 + 1) * w + x0;
+                    let o11 = o01 + 1;
+                    self.data[o00] as f64 * c00
+                        + self.data[o10] as f64 * c10
+                        + self.data[o01] as f64 * c01
+                        + self.data[o11] as f64 * c11
+                };
+                wbuf[0] = bright_w;
+                wbuf[1] = 255.0 - bright_w;
             }
             MapLayout::Cartesian { w, h, r_fit, mirror, rotate_turns } => {
                 if w == 0 || h == 0 || r_fit <= 0.0 {

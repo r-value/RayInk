@@ -150,6 +150,8 @@ class Mixer:
     pattern contributes `dark_xyz` (its residual haze).  Colours are requested in
     sRGB; sRGB white is mapped to the light source's white (Bradford)."""
 
+    is_mono = False
+
     def __init__(self, prim_xyz, dark_xyz=None, light="planck:6500", gamma=1.0):
         self.P = np.asarray(prim_xyz, dtype=np.float64)      # (3,3) rows = primaries
         assert self.P.shape == (3, 3), "exactly three chromatic primaries are supported"
@@ -203,6 +205,52 @@ class Mixer:
         """Fraction of the sRGB chromaticity triangle inside the primaries' triangle."""
         pr = xy(self.P @ np.linalg.inv(self.A).T)      # primaries as seen relative to D65 white
         return triangle_coverage(SRGB_PRIMARIES_XY, pr, n), pr
+
+
+class MonoMixer:
+    """Area-fraction mixing of a single bright diffraction grating plus a dark pattern."""
+
+    is_mono = True
+
+    def __init__(self, bright_xyz, dark_xyz=None, light="planck:6500", gamma=1.0):
+        self.P = np.asarray(bright_xyz, dtype=np.float64).reshape(1, 3)
+        self.dark = np.zeros(3) if dark_xyz is None else np.asarray(dark_xyz, dtype=np.float64).reshape(3,)
+        self.light = light
+        self.gamma = float(gamma)
+        self.A = adapt_matrix(D65_XYZ, white_xyz(light))
+        self.y_bright = float(self.P[0, 1])
+        self.y_dark = float(self.dark[1])
+        self.scale = 1.0 / max(self.y_bright, 1e-18)
+
+    def luma(self, srgb):
+        """Relative linear luminance Y in 0..1 from sRGB (..., 3) or scalar grayscale."""
+        arr = np.asarray(srgb, dtype=np.float64)
+        if arr.ndim >= 1 and arr.shape[-1] == 3:
+            y = srgb_to_linear(arr) @ M_RGB2XYZ[1]
+        else:
+            y = srgb_to_linear(arr)
+        return np.clip(y, 0.0, 1.0)
+
+    def fractions(self, srgb):
+        """srgb (..., 3) or grayscale in 0..1 -> area fractions (..., 2): [bright, dark]."""
+        y = self.luma(srgb)
+        a = y ** (1.0 / self.gamma) if self.gamma != 1.0 else y
+        a = np.clip(a, 0.0, 1.0)
+        return np.stack([a, 1.0 - a], axis=-1)
+
+    def render(self, area):
+        """Bright area fraction (..., 1) or (...) -> neutral sRGB (..., 3) matching calibrated contrast."""
+        a = np.asarray(area, dtype=np.float64)
+        if a.ndim >= 1 and a.shape[-1] == 1:
+            a = a[..., 0]
+        a = np.clip(a, 0.0, 1.0) ** self.gamma
+        y = a * (self.y_bright - self.y_dark) + self.y_dark
+        lin_y = y / max(self.y_bright, 1e-18)
+        return linear_to_srgb(np.repeat(lin_y[..., None], 3, axis=-1))
+
+    def contrast(self):
+        """Peak bright-to-dark luminance contrast ratio."""
+        return float(self.y_bright / max(self.y_dark, 1e-18))
 
 
 def triangle_coverage(tri_a, tri_b, n=200):

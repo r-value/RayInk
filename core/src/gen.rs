@@ -156,13 +156,16 @@ impl StrategySpec {
 #[derive(Clone, Debug, Deserialize)]
 pub struct MapSpec {
     pub path: String,
-    /// "" or "polar" (default): [nr][nt][K]; "cartesian": [h][w][K] sampled directly from the image
+    /// "" or "polar" (default): [nr][nt][K]; "polar-bit": packed 1-bit [nr][nt];
+    /// "cartesian": [h][w][K]; "cartesian-u8": [h][w] bright u8; "cartesian-bit": packed 1-bit [h][w]
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub nr: usize,
     #[serde(default)]
     pub nt: usize,
+    #[serde(default)]
+    pub repeat: u32,
     #[serde(default)]
     pub w: usize,
     #[serde(default)]
@@ -248,14 +251,46 @@ impl Job {
         self.map.as_ref().map(|m| {
             let mut data = Vec::new();
             std::fs::File::open(&m.path).expect("map file").read_to_end(&mut data).unwrap();
-            let (layout, expected) = if m.kind == "cartesian" {
-                let r_fit = if m.r_fit_mm > 0.0 { m.r_fit_mm } else { m.r_out_mm };
-                (
+            let r_fit = if m.r_fit_mm > 0.0 { m.r_fit_mm } else { m.r_out_mm };
+            let (layout, expected) = match m.kind.as_str() {
+                "cartesian" => (
                     MapLayout::Cartesian { w: m.w, h: m.h, r_fit, mirror: m.mirror, rotate_turns: m.rotate_turns },
                     m.w * m.h * self.palette.len(),
-                )
-            } else {
-                (MapLayout::Polar { nr: m.nr, nt: m.nt }, m.nr * m.nt * self.palette.len())
+                ),
+                "cartesian-u8" => {
+                    assert_eq!(self.palette.len(), 2, "cartesian-u8 requires 2-pattern mono palette");
+                    (
+                        MapLayout::CartesianU8 {
+                            w: m.w,
+                            h: m.h,
+                            r_fit,
+                            mirror: m.mirror,
+                            rotate_turns: m.rotate_turns,
+                        },
+                        m.w * m.h,
+                    )
+                }
+                "cartesian-bit" => {
+                    assert_eq!(self.palette.len(), 2, "cartesian-bit requires 2-pattern mono palette");
+                    (
+                        MapLayout::CartesianBit {
+                            w: m.w,
+                            h: m.h,
+                            r_fit,
+                            mirror: m.mirror,
+                            rotate_turns: m.rotate_turns,
+                        },
+                        (m.w * m.h + 7) / 8,
+                    )
+                }
+                "polar-bit" => {
+                    assert_eq!(self.palette.len(), 2, "polar-bit requires 2-pattern mono palette");
+                    (MapLayout::PolarBit { nr: m.nr, nt: m.nt, repeat: m.repeat }, (m.nr * m.nt + 7) / 8)
+                }
+                "" | "polar" => {
+                    (MapLayout::Polar { nr: m.nr, nt: m.nt, repeat: m.repeat }, m.nr * m.nt * self.palette.len())
+                }
+                other => panic!("unknown map kind {}", other),
             };
             assert_eq!(data.len(), expected, "map size mismatch");
             MixMap { layout, k: self.palette.len(), r_in: m.r_in_mm, r_out: m.r_out_mm, data, fallback: self.fallback }
@@ -356,20 +391,25 @@ impl Job {
         let mut pats = [0usize; DC_PER_FRAME];
         let mut phb = [0.0; DC_PER_FRAME];
         let mut dphs = [0.0; DC_PER_FRAME];
-        let mut cached: Option<(usize, f64, [f64; DC_PER_FRAME])> = None;
+        let mut cached: [Option<(f64, [f64; DC_PER_FRAME])>; 8] = [None; 8];
         let mut j0 = 0usize;
         while j0 < DC_PER_FRAME {
             let j1 = (j0 + step).min(DC_PER_FRAME);
             let dx = ((j0 + j1) * BLOCK_CBS) as f64 * 0.5;
             let pat = self.choose_at_rt(map, r_f0, turns_f0 + dx * dturns);
-            let (dp, cphb) = match cached {
-                Some((cp, cdp, cphb)) if cp == pat => (cdp, cphb),
-                _ => {
+            let (dp, cphb) = if pat < cached.len() {
+                if let Some(hit) = cached[pat] {
+                    hit
+                } else {
                     let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
                     let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
-                    cached = Some((pat, dp, cphb));
+                    cached[pat] = Some((dp, cphb));
                     (dp, cphb)
                 }
+            } else {
+                let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                (dp, cphb)
             };
             for j in j0..j1 {
                 pats[j] = pat;

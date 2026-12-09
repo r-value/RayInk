@@ -23,10 +23,11 @@ import os
 
 import numpy as np
 
-from . import art, geometry, runner
-from .ref.bdconst import DATA_ZONE_R0_MM, TRACK_PITCH_NM
+from . import art, geometry, preview, runner
+from .ref.bdconst import CHANNEL_BIT_NM, DATA_ZONE_FIRST_PSN, DATA_ZONE_R0_MM, TRACK_PITCH_NM, WOBBLE_CBS
 
 DIV = dict(mode="free", block_jitter=1.0, block_group=4)          # the default since 2026-11-22
+MONO_DIV = dict(mode="free", block_jitter=1.0, block_group=art.DEFAULT_MONO_BLOCK_GROUP)
 DET = dict(mode="track", chirp=0.008)                             # deterministic radial diffuser
 
 
@@ -239,8 +240,16 @@ def cal_bands():
     return b
 
 
-def _index_map():
-    """dark ring with four spokes: R at azimuth 0, G at 1/4 turn, B at 1/2, white at 3/4"""
+def _index_map(n_pat=4):
+    """dark ring with four spokes: R/G/B/W for 4-pattern, or bright spokes (0 deg wider) for 2-pattern mono"""
+    if n_pat == 2:
+        w = np.zeros((1, INDEX_NT, 2), dtype=np.uint8)
+        w[..., 1] = 255
+        az = (np.arange(INDEX_NT) + 0.5) / INDEX_NT
+        for a0, half_w in ((0.0, 2.5 / 360), (0.25, 1.2 / 360), (0.5, 1.2 / 360), (0.75, 1.2 / 360)):
+            d = np.abs((az - a0 + 0.5) % 1.0 - 0.5)
+            w[0, d <= half_w] = (255, 0)
+        return w
     w = np.zeros((1, INDEX_NT, 4), dtype=np.uint8)
     w[..., 3] = 255
     az = (np.arange(INDEX_NT) + 0.5) / INDEX_NT
@@ -248,6 +257,259 @@ def _index_map():
         d = np.abs((az - a0 + 0.5) % 1.0 - 0.5)
         w[0, d <= INDEX_HALF_WIDTH] = weights
     return w
+
+
+# ---- monochrome resolution test card ----------------------------------------------------
+_FONT_5X7 = {
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
+}
+
+
+def _render_text(mask, text, r0, c0, scale_r, scale_c, val=True):
+    """Stamp crisp 5x7 bitmap text onto 2D bool array `mask`."""
+    sr = max(1, int(round(scale_r)))
+    sc = max(1, int(round(scale_c)))
+    nr, nt = mask.shape
+    cur_c = int(round(c0))
+    for ch in text.upper():
+        glyph = _FONT_5X7.get(ch, _FONT_5X7[" "])
+        for gy, row_s in enumerate(glyph):
+            y0 = int(round(r0)) + gy * sr
+            y1 = min(nr, y0 + sr)
+            if y1 <= 0 or y0 >= nr:
+                continue
+            y0c = max(0, y0)
+            for gx, bit_c in enumerate(row_s):
+                if bit_c == "1":
+                    x0 = cur_c + gx * sc
+                    x1 = min(nt, x0 + sc)
+                    if x1 > 0 and x0 < nt:
+                        mask[y0c:y1, max(0, x0):x1] = val
+        cur_c += 6 * sc
+
+
+def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
+    """Build polar map `(data_bytes, map_kind, nr, nt, repeat)` for a Section B/C mono band."""
+    from PIL import Image
+
+    r_mid = 0.5 * (r_in_mm + r_out_mm)
+    dr_um = max((r_out_mm - r_in_mm) * 1000.0, 1.0)
+    sector_arc_um = 2.0 * np.pi * r_mid * 1000.0 / max(1, repeat)
+
+    if kind == "mono-wedge":
+        steps = np.floor(np.arange(16) / 15.0 * 255.0 + 0.5).astype(np.uint8)
+        w = np.stack([steps, 255 - steps], axis=-1)[None, :, :]
+        return w.tobytes(), "polar", 1, 16, repeat
+
+    if kind == "mono-ramp-r2":
+        nt = 256
+        x = (np.arange(nt) + 0.5) / nt
+        t = np.clip((x - 0.1) / 0.8, 0.0, 1.0)
+        u8 = np.floor(t * 255.0 + 0.5).astype(np.uint8)
+        w = np.stack([u8, 255 - u8], axis=-1)[None, :, :]
+        return w.tobytes(), "polar", 1, nt, repeat
+
+    if kind == "mono-ramp-fs":
+        cell_um = max(1, WOBBLE_CBS) * float(geo["cb_nm"]) * 1e-3
+        nr = int(np.clip(round(dr_um / cell_um), 8, 96))
+        nt = int(np.clip(np.ceil(sector_arc_um / cell_um), 128, 1024))
+        x = (np.arange(nt) + 0.5) / nt
+        t = np.clip((x - 0.1) / 0.8, 0.0, 1.0)
+        ramp = np.repeat((t * 255.0 + 0.5).astype(np.uint8)[None, :], nr, axis=0)
+        bits = np.asarray(Image.fromarray(ramp, mode="L").convert("1", dither=Image.Dither.FLOYDSTEINBERG), dtype=bool)
+        return art.pack_bits(bits), "polar-bit", nr, nt, repeat
+
+    if kind == "mono-rings":
+        pitch_um = float(geo["track_pitch_um"])
+        nr = max(16, int(round(dr_um / pitch_um)))
+        half_periods = (40.0, 20.0, 10.0, 5.0, 2.5, 1.28, 0.64)
+        n_grp = len(half_periods)
+        r_um = (np.arange(nr) + 0.5) / nr * dr_um
+        bits = np.zeros((nr, 1), dtype=bool)
+        grp_w = dr_um / n_grp
+        pad = grp_w * 0.12
+        for i, hp in enumerate(half_periods):
+            y0 = i * grp_w + pad
+            y1 = (i + 1) * grp_w - pad
+            sel = (r_um >= y0) & (r_um < y1)
+            if sel.any():
+                bits[sel, 0] = (np.floor((r_um[sel] - y0) / hp).astype(np.int64) % 2) == 0
+        return art.pack_bits(bits), "polar-bit", nr, 1, 1
+
+    nr = int(np.clip(round(dr_um / 2.0), 32, 1024))
+    nt = int(np.clip(np.ceil(sector_arc_um / 2.5), 160, 4096))
+    r_um = (np.arange(nr) + 0.5) / nr * dr_um
+    a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
+    dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+    pitches = (80.0, 40.0, 20.0, 2.0 * dc_um, dc_um)
+    labels = ("80", "40", "20", "10", "5")
+    bits = np.zeros((nr, nt), dtype=bool)
+
+    if kind in ("mono-bars", "mono-checker"):
+        m_arc = sector_arc_um * 0.08
+        col_span = (sector_arc_um - 2.0 * m_arc) / len(pitches)
+        col_gap = col_span * 0.10
+        row_px_um = dr_um / nr
+        col_px_um = sector_arc_um / nt
+        for i, (hp, lbl) in enumerate(zip(pitches, labels)):
+            x0 = m_arc + i * col_span + col_gap
+            x1 = m_arc + (i + 1) * col_span - col_gap
+            c_idx = np.nonzero((a_um >= x0) & (a_um < x1))[0]
+            if c_idx.size == 0:
+                continue
+            if kind == "mono-bars":
+                r_lbl_end = 0.30 * dr_um
+                r_bar_start = 0.36 * dr_um
+                r_bar_end = 0.94 * dr_um
+                # stamp crisp numeric label above the bar column
+                lbl_w_chars = len(lbl) * 6 - 1
+                sc = max(1, int((x1 - x0) * 0.55 / max(1, lbl_w_chars * col_px_um)))
+                sr = max(1, int((r_lbl_end * 0.72) / (7 * row_px_um)))
+                char_r0 = max(1, int((r_lbl_end - 7 * sr * row_px_um) * 0.5 / row_px_um))
+                char_c0 = int(round((0.5 * (x0 + x1) / sector_arc_um) * nt - 0.5 * lbl_w_chars * sc))
+                _render_text(bits, lbl, char_r0, char_c0, sr, sc, val=True)
+                r_idx = np.nonzero((r_um >= r_bar_start) & (r_um < r_bar_end))[0]
+                if r_idx.size > 0:
+                    pat = (np.floor((a_um[c_idx] - x0) / hp).astype(np.int64) % 2) == 0
+                    bits[r_idx[:, None], c_idx[None, :]] = pat[None, :]
+            else:
+                r_idx = np.nonzero((r_um >= 0.08 * dr_um) & (r_um < 0.92 * dr_um))[0]
+                if r_idx.size > 0:
+                    rr = np.floor((r_um[r_idx] - 0.08 * dr_um) / hp).astype(np.int64)[:, None]
+                    cc = np.floor((a_um[c_idx] - x0) / hp).astype(np.int64)[None, :]
+                    bits[r_idx[:, None], c_idx[None, :]] = ((rr + cc) % 2) == 0
+        return art.pack_bits(bits), "polar-bit", nr, nt, repeat
+
+    if kind == "mono-star-text":
+        # Left half: 36-spoke circular Siemens star in physical um coordinates
+        cx_um = sector_arc_um * 0.28
+        cy_um = dr_um * 0.50
+        r_star = min(dr_um * 0.44, sector_arc_um * 0.20)
+        dy = r_um[:, None] - cy_um
+        dx = a_um[None, :] - cx_um
+        rad = np.hypot(dx, dy)
+        ang = (np.arctan2(dy, dx) / (2.0 * np.pi)) % 1.0
+        in_star = (rad <= r_star) & (rad >= min(12.0, r_star * 0.05))
+        bits[in_star] = (np.floor(ang[in_star] * 72.0).astype(np.int64) % 2) == 0
+
+        # Right half: positive (top) and negative (bottom) microtext + 1-block / 2-block hairlines
+        rx0 = int(round(nt * 0.52))
+        rx1 = int(round(nt * 0.94))
+        row_px_um = dr_um / nr
+        col_px_um = sector_arc_um / nt
+        # Top half (positive bright text on dark)
+        sr_big = max(1, int(round(0.18 * dr_um / (7 * row_px_um))))
+        sc_big = max(1, int(round(sr_big * row_px_um / col_px_um)))
+        sr_sm = max(1, sr_big // 2)
+        sc_sm = max(1, sc_big // 2)
+        _render_text(bits, "RAYINK 5UM", int(nr * 0.08), rx0, sr_big, sc_big, val=True)
+        _render_text(bits, "10UM 5UM", int(nr * 0.28), rx0, sr_sm, sc_sm, val=True)
+        # Bottom half (negative dark text on bright rectangle)
+        y_neg0 = int(round(nr * 0.52))
+        y_neg1 = int(round(nr * 0.94))
+        if y_neg1 > y_neg0 and rx1 > rx0:
+            bits[y_neg0:y_neg1, rx0:rx1] = True
+            _render_text(bits, "RAYINK 5UM", int(nr * 0.56), rx0 + sc_big, sr_big, sc_big, val=False)
+            _render_text(bits, "10UM 5UM", int(nr * 0.76), rx0 + sc_big, sr_sm, sc_sm, val=False)
+        return art.pack_bits(bits), "polar-bit", nr, nt, repeat
+
+    raise ValueError("unknown mono target kind: %s" % kind)
+
+
+def mono_bands(
+    K=art.DEFAULT_K,
+    wavelength=art.DEFAULT_MONO_WAVELENGTH,
+    dark_period=art.DEFAULT_DARK_PERIOD,
+    cb_nm=CHANNEL_BIT_NM,
+    geo=None,
+    lba0_psn=DATA_ZONE_FIRST_PSN,
+    user_clusters=None,
+    r_in=None,
+    r_out=None,
+    scale=1.0,
+):
+    """Build the monochrome optical + resolution test card band list.
+
+    When `scale == 1.0` and `geo` is supplied, checks whether Section C overlaps any
+    integer-cluster parity dark arc (3c/4c/5c) and inserts a narrow dark guard band
+    before Section C when space permits.
+    """
+    pal_main = art.mono_patterns_for(K, wavelength, dark_period, cb_nm)
+    idx_opts = dict(palette=pal_main)
+    c_opts = dict(palette=pal_main, color_blocks=1, repeat=12)
+    b_opts_u8 = dict(palette=pal_main, color_blocks=1, repeat=12)
+
+    pre_c = [
+        ("I", "index 1", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
+        ("A", "L535, bg=2 (10.3 um)", 0.6, ("pattern", 0), MONO_DIV, {}, 0, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, 535.0, dark_period, cb_nm))),
+        ("A", "L%d, bg=2 (10.3 um)" % round(wavelength), 0.6, ("pattern", 0), MONO_DIV, {}, 1, MARK_STEP_TURNS,
+         dict(palette=pal_main)),
+        ("A", "L570, bg=2 (10.3 um)", 0.6, ("pattern", 0), MONO_DIV, {}, 2, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, 570.0, dark_period, cb_nm))),
+        ("A", "K dark 7.0 cb (313 nm)", 0.6, ("pattern", 1), MONO_DIV, {}, 3, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, wavelength, 7.0, cb_nm))),
+        ("A", "K dark 6.0 cb (268 nm)", 0.6, ("pattern", 1), MONO_DIV, {}, 4, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, wavelength, 6.0, cb_nm))),
+        ("A", "L%d, bg=1 (5.1 um)" % round(wavelength), 0.6, ("pattern", 0),
+         dict(mode="free", block_jitter=1.0, block_group=1), {}, 5, MARK_STEP_TURNS, dict(palette=pal_main)),
+        ("A", "L%d, bg=4 (20.6 um)" % round(wavelength), 0.6, ("pattern", 0),
+         dict(mode="free", block_jitter=1.0, block_group=4), {}, 6, MARK_STEP_TURNS, dict(palette=pal_main)),
+        ("A", "L%d, bg=off (free)" % round(wavelength), 0.6, ("pattern", 0),
+         dict(mode="free"), {}, 7, MARK_STEP_TURNS, dict(palette=pal_main)),
+        ("B", "16-step grey wedge (0..100%)", 0.8, ("mono-wedge",), MONO_DIV, {}, None, MARK_STEP_TURNS, b_opts_u8),
+        ("B", "grey ramp: R2 dither (u8)", 0.6, ("mono-ramp-r2",), MONO_DIV, {}, None, MARK_STEP_TURNS, b_opts_u8),
+        ("B", "grey ramp: Floyd-Steinberg (1-bit)", 0.6, ("mono-ramp-fs",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("I", "index 2", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
+    ]
+    sec_c = [
+        ("C", "scale + tangential bars (80..5.14 um)", 1.2, ("mono-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "radial fine rings (40..0.64 um)", 1.2, ("mono-rings",), MONO_DIV, {}, None, MARK_STEP_TURNS,
+         dict(palette=pal_main, color_blocks=1, repeat=1)),
+        ("C", "2D checkerboards (80..5.14 um)", 1.0, ("mono-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "Siemens star + pos/neg microtext", 1.4, ("mono-star-text",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+    ]
+    post_c = [
+        ("I", "index 3", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
+    ]
+
+    if scale >= 0.99 and geo is not None and user_clusters is not None:
+        sp = geometry.Spiral(geo)
+        off = geometry.zone_offset(lba0_psn)
+        r_start = max(r_in or float(sp.radius_of_cluster(off)), float(sp.radius_of_cluster(off)))
+        r_limit = min(r_out or float(sp.radius_of_cluster(off + user_clusters)), float(sp.radius_of_cluster(off + user_clusters)))
+        r_c0 = r_start + sum(b[2] for b in pre_c)
+        w_c = sum(b[2] for b in sec_c)
+        w_post = sum(b[2] for b in post_c)
+        arcs = preview.dark_arc_radii(geo, r_c0 - 0.25, r_c0 + w_c + 0.25)
+        if arcs:
+            target_after = arcs[-1]["r_mm"] + 0.30
+            guard_w = target_after - r_c0
+            if guard_w > 0.05 and (r_c0 + guard_w + w_c + w_post) <= r_limit + 1e-6:
+                pre_c.append(("G", "dark arc guard (%dc)" % arcs[-1]["k"], guard_w, ("pattern", 1),
+                              MONO_DIV, {}, None, MARK_STEP_TURNS, dict(palette=pal_main)))
+
+    return pre_c + sec_c + post_c
 
 
 def layout(geo, lba0_psn, user_clusters, bands=None, r_in=None, r_out=None, min_last_mm=1.0, scale=1.0):
@@ -261,20 +523,23 @@ def layout(geo, lba0_psn, user_clusters, bands=None, r_in=None, r_out=None, min_
     r_first, r_last = float(sp.radius_of_cluster(off)), float(sp.radius_of_cluster(off + user_clusters))
     r = max(r_in or r_first, r_first)
     fixed = sum(w for _s, _n, w, *_ in bands) * scale
-    min_last_mm = min_last_mm * scale
-    r_end = min(r_out or (r_last if scale == 1.0 else r + fixed + min_last_mm), r_last)
-    if r + fixed + min_last_mm > r_end + 1e-9:
-        raise ValueError("the card needs %.2f mm, only %.2f mm available" % (fixed + min_last_mm, r_end - r))
+    req_last = min_last_mm * scale if (bands and bands[-1][2] <= 0) else 0.0
+    r_end = min(r_out or (r_last if scale == 1.0 else r + fixed + req_last), r_last)
+    if r + fixed + req_last > r_end + 1e-9:
+        raise ValueError("the card needs %.2f mm, only %.2f mm available" % (fixed + req_last, r_end - r))
     out = []
     c0 = int(np.ceil(float(sp.cluster_of_radius(r)) - 1e-9)) - off
     for sec, name, width, content, phase, drive, *rest in bands:
         r1 = r + width * scale if width > 0 else r_end
         c1 = min(int(np.ceil(float(sp.cluster_of_radius(r1)) - 1e-9)) - off, user_clusters)
-        out.append(dict(section=sec, name=name, r_in_mm=float(sp.radius_of_cluster(off + c0)),
-                        r_out_mm=float(sp.radius_of_cluster(off + c1)), first_cluster=c0, clusters=c1 - c0,
-                        content=list(content), phase=phase, drive=drive,
-                        mark=rest[0] if len(rest) > 0 else None,
-                        mark_step=rest[1] if len(rest) > 1 else MARK_STEP_TURNS))
+        band = dict(section=sec, name=name, r_in_mm=float(sp.radius_of_cluster(off + c0)),
+                    r_out_mm=float(sp.radius_of_cluster(off + c1)), first_cluster=c0, clusters=c1 - c0,
+                    content=list(content), phase=phase, drive=drive,
+                    mark=rest[0] if len(rest) > 0 else None,
+                    mark_step=rest[1] if len(rest) > 1 else MARK_STEP_TURNS)
+        if len(rest) > 2 and rest[2]:
+            band["opts"] = dict(rest[2])
+        out.append(band)
         r, c0 = r1, c1
     return out
 
@@ -282,10 +547,10 @@ def layout(geo, lba0_psn, user_clusters, bands=None, r_in=None, r_out=None, min_
 def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DEFAULT_WAVELENGTHS,
           dark_period=art.DEFAULT_DARK_PERIOD, light="planck:6500", lock=None, workdir="out/cal", bands=None,
           r_in=None, r_out=None, threads=0, verify=True, log=print, min_last_mm=1.0, scale=1.0, layout_only=False,
-          finish_mode="auto", finish_chain=0, batch_clusters=0):
+          finish_mode="auto", finish_chain=0, batch_clusters=0, palette=None, fast=False):
     """Generate the card image `out` and `<out>.card.json` (`layout_only`: plan it, write nothing)."""
     lock = lock or art.default_lock()
-    palette = art.patterns_for(K, wavelengths, dark_period, geo["cb_nm"])
+    palette = palette if palette is not None else art.patterns_for(K, wavelengths, dark_period, geo["cb_nm"])
     cal_geo = dict(r0_mm=DATA_ZONE_R0_MM, track_pitch_um=TRACK_PITCH_NM / 1000, cb_nm=geo["cb_nm"], theta0_turns=0.0)
     plan = layout(geo, lba0_psn, user_clusters, bands, r_in, r_out, min_last_mm, scale)
     info = dict(image=out, clusters=plan[-1]["first_cluster"] + plan[-1]["clusters"], lba0_psn=lba0_psn, geometry=geo,
@@ -302,41 +567,70 @@ def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DE
     for i, b in enumerate(plan):
         tag = "%02d" % i
         kind = b["content"][0]
+        opts = b.get("opts") or {}
+        b_palette = opts.get("palette") or palette
+        n_pat = len(b_palette)
         log("[%2d/%d] r = %.3f .. %.3f mm  %6d clusters  %s: %s" % (
             i + 1, len(plan), b["r_in_mm"], b["r_out_mm"], b["clusters"], b["section"], b["name"]))
         if b["clusters"] <= 0:
             continue
         phase = dict(zone_um=50.0, seed=i + 1, **{k: v for k, v in b["phase"].items() if k != "zone_um"})
+        if fast and phase.get("block_jitter", 0.0) > 0.0 and phase.get("mode", "aligned") == "free":
+            phase.setdefault("block_phi_bins", 8)
         strategy = b["drive"].get("strategy")
+        map_path = os.path.join(side, tag + ".map")
+        map_spec = None
         if kind in ("pattern", "area"):
-            base = np.zeros(4, dtype=np.uint8)
+            base = np.zeros(n_pat, dtype=np.uint8)
             if kind == "pattern":
                 base[b["content"][1]] = 255
             else:                                               # exact, known area fractions
-                base = _weights(b["content"][1])
+                base = _weights(b["content"][1]) if n_pat == 4 else art.fractions_to_weights(b["content"][1])
             if b.get("mark") is None:
-                weights = base.reshape(1, 1, 4)
+                weights = base.reshape(1, 1, n_pat)
             else:                                               # the band writes its own code
                 weights = _mark_map(b["mark"], base, step=b.get("mark_step", MARK_STEP_TURNS))
+            b["weights"] = [int(x) for x in weights.reshape(-1, n_pat)[0]]
+            weights.tofile(map_path)
+            map_spec = dict(path=map_path, nr=weights.shape[0], nt=weights.shape[1], r_in_mm=0.0, r_out_mm=100.0)
         elif kind == "index":
-            weights = _index_map()
+            weights = _index_map(n_pat=n_pat)
+            b["weights"] = "index"
+            weights.tofile(map_path)
+            map_spec = dict(path=map_path, nr=weights.shape[0], nt=weights.shape[1], r_in_mm=0.0, r_out_mm=100.0)
+        elif kind.startswith("mono-"):
+            repeat = int(opts.get("repeat", 12))
+            data_bytes, map_kind, nr, nt, repeat_eff = _mono_res_target(
+                kind, b["r_in_mm"], b["r_out_mm"], geo, repeat=repeat
+            )
+            with open(map_path, "wb") as mf:
+                mf.write(data_bytes)
+            b["weights"] = "%s(%dx%dx%d)" % (map_kind, nr, nt, repeat_eff)
+            map_spec = dict(path=map_path, kind=map_kind, nr=nr, nt=nt, repeat=repeat_eff,
+                            r_in_mm=b["r_in_mm"], r_out_mm=b["r_out_mm"])
         else:
-            key = json.dumps([b["phase"], strategy], sort_keys=True)
+            key = json.dumps([b_palette, b["phase"], strategy], sort_keys=True)
             if key not in mixers:
-                cal = art.calibrate_palette(palette, K, cal_geo, lock, strategy, light, workdir,
+                cal = art.calibrate_palette(b_palette, K, cal_geo, lock, strategy, light, workdir,
                                             phase=dict(zone_um=50.0, **{k: v for k, v in b["phase"].items() if k != "zone_um"}))
                 mixers[key] = art.mixer_from_calibration(cal, light)
             rgb01 = _srgb01(b["content"][1])              # the chart stores 8-bit sRGB values
             weights = art.fractions_to_weights(mixers[key].fractions(rgb01))[None, None, :]
-        b["weights"] = [int(x) for x in weights.reshape(-1, 4)[0]] if kind != "index" else "index"
-        weights.tofile(os.path.join(side, tag + ".map"))
+            b["weights"] = [int(x) for x in weights.reshape(-1, n_pat)[0]]
+            weights.tofile(map_path)
+            map_spec = dict(path=map_path, nr=weights.shape[0], nt=weights.shape[1], r_in_mm=0.0, r_out_mm=100.0)
         job = dict(geometry=geo, lba0_psn=lba0_psn, first_cluster=b["first_cluster"], clusters=b["clusters"],
-                   palette=palette, phase=phase, fallback=3, lock=lock, out=out,
-                   states=os.path.join(side, tag + ".states"),
-                   map=dict(path=os.path.join(side, tag + ".map"), nr=weights.shape[0], nt=weights.shape[1],
-                            r_in_mm=0.0, r_out_mm=100.0),
+                   palette=b_palette, phase=phase, fallback=n_pat - 1, lock=lock, out=out,
+                   states=os.path.join(side, tag + ".states"), map=map_spec,
                    stripe_tracks=300 if phase.get("mode", "aligned") == "aligned" else 0, threads=threads,
                    link=b["drive"].get("link", "continuous"))
+        if opts.get("color_blocks"):
+            job["color_blocks"] = int(opts["color_blocks"])
+            if map_spec["nt"] > 1:
+                cell_len_um = job["color_blocks"] * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+                job["dither_cells"] = max(int(np.ceil(2.0 * np.pi * b["r_out_mm"] * 1000.0 / cell_len_um)), 4096)
+        if opts.get("dither_cells"):
+            job["dither_cells"] = int(opts["dither_cells"])
         if finish_mode and finish_mode != "auto":
             job["finish_mode"] = finish_mode
         if finish_chain:
@@ -346,7 +640,7 @@ def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DE
         if strategy:
             job["strategy"] = strategy
         b["job"] = job
-        b["gen"] = runner.generate(job, quiet=True)
+        b["gen"] = runner.generate(job, fast=fast, quiet=True)
         if verify:
             v = runner.verify(job, variants_every=max(1, b["clusters"] // 8), quiet=True)
             b["verify"] = dict(chain_breaks=v["chain_breaks"], variant_diff_bits=v["variant_diff_bits"],
@@ -356,7 +650,8 @@ def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DE
         done += b["clusters"]
         log("        done: %d of %d clusters, %.0f clusters/s, non-robust decisions %d, bridge failures %d" % (
             done, total, b["clusters"] / max(b["gen"]["seconds"], 1e-9), b["gen"]["nonrobust_decisions"], b["gen"]["bridge_failures"]))
-    json.dump(info, open(out + ".card.json", "w"), indent=1)
+    with open(out + ".card.json", "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=1)
     return info
 
 
@@ -374,6 +669,8 @@ def _display_colour(b, palette, K, cb_nm):
     """rough screen colour of a band at the design viewing angle (for the legend only)"""
     from . import optics
 
+    pal = (b.get("opts") or {}).get("palette") or palette
+
     def line(lam):                       # monochromatic light of wavelength lam -> sRGB, clipped
         if not 380 <= lam <= 700:
             return (30, 30, 34)
@@ -383,13 +680,19 @@ def _display_colour(b, palette, K, cb_nm):
 
     kind = b["content"][0]
     if kind == "pattern":
-        return line(K * cb_nm * palette[b["content"][1]]["period_cb"])
+        return line(K * cb_nm * pal[b["content"][1]]["period_cb"])
     if kind == "area":                                   # known area fractions: blend in linear light
-        cols = [line(K * cb_nm * palette[i]["period_cb"]) for i in range(3)] + [(30, 30, 34)]
+        cols = [line(K * cb_nm * p["period_cb"]) for p in pal[:-1]] + [(30, 30, 34)]
         lin = sum(f * (np.asarray(c, dtype=np.float64) / 255.0) ** 2.2 for f, c in zip(b["content"][1], cols))
         return tuple(int(255 * v ** (1 / 2.2)) for v in np.clip(lin, 0, 1))
     if kind == "srgb":
         return tuple(int(255 * v) for v in _srgb01(b["content"][1]))
+    if kind in ("mono-wedge", "mono-ramp-r2", "mono-ramp-fs"):
+        c = line(K * cb_nm * pal[0]["period_cb"])
+        return tuple(int(round(0.55 * v + 0.45 * 32)) for v in c)
+    if kind in ("mono-bars", "mono-rings", "mono-checker", "mono-star-text"):
+        c = line(K * cb_nm * pal[0]["period_cb"])
+        return tuple(int(round(0.75 * v + 0.25 * 32)) for v in c)
     return (30, 30, 34)
 
 
@@ -419,7 +722,15 @@ def legend(info, path, size=1500):
     circle(info["bands"][0]["r_in_mm"], (205, 205, 210))
     circle(7.5, (248, 248, 248))
     # index spokes: azimuth increases clockwise on screen when the disc is seen from the data side
-    cols = ((230, 40, 40), (40, 200, 60), (60, 80, 240), (240, 240, 240))
+    if len(info["palette"]) == 2:
+        from . import optics
+        lam0 = info["K"] * cb * info["palette"][0]["period_cb"]
+        rgb0 = optics.cmf(np.array([lam0]))[0] @ optics.M_XYZ2RGB.T
+        rgb0 = np.clip(rgb0 / max(rgb0.max(), 1e-9), 0, 1)
+        c_mono = tuple(int(255 * v ** (1 / 2.2)) for v in rgb0)
+        cols = (c_mono, c_mono, c_mono, c_mono)
+    else:
+        cols = ((230, 40, 40), (40, 200, 60), (60, 80, 240), (240, 240, 240))
     for b in info["bands"]:
         if b["content"][0] != "index":
             continue

@@ -56,6 +56,7 @@ def plan_layout(
     r_fit=None,
     source_kind="image",
     hybrid_plan=None,
+    bytes_per_px=4.0,
 ):
     """Compute effective disc layout, storage/runtime estimates, and pitfall warnings."""
     sp = geometry.Spiral(geo)
@@ -144,7 +145,7 @@ def plan_layout(
                 mw = max(2, int(round(mw * scale)))
                 mh = max(2, int(round(mh * scale)))
         eff_um = 2.0 * r_fit_eff * 1000.0 / max(min(mw, mh), 1)
-        map_mib = mw * mh * 4 / (2 ** 20)
+        map_mib = mw * mh * float(bytes_per_px) / (2 ** 20)
         if color_blocks > 0:
             cell_len_um = color_blocks * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
             dither_cells = max(int(np.ceil(2.0 * np.pi * r_out_eff * 1000.0 / cell_len_um)), 4096)
@@ -186,8 +187,9 @@ def fast_calibrate_palette(palette, K, cb_nm, light="planck:6500", phase=None):
     amp_all = amp_designed * art.DESIGNED_FRACTION
 
     f = np.linspace(0.02, 0.45, 2048)
+    n_prim = len(palette) - 1
     prim_lines = []
-    for pat in palette[:3]:
+    for pat in palette[:n_prim]:
         if block_jitter > 0.0:
             l_cell = WOBBLE_CBS * block_group
             p_line = np.sinc((f - 1.0 / pat["period_cb"]) * l_cell) ** 2
@@ -199,10 +201,14 @@ def fast_calibrate_palette(palette, K, cb_nm, light="planck:6500", phase=None):
 
     # DC-free 17PP broadband parity haze rises roughly as f^2 at low spatial frequencies
     haze_dir = optics.pattern_xyz(f, f ** 2, K, cb_nm, light)
-    tmp_mixer = optics.Mixer(np.asarray(prim_lines, dtype=np.float64), dark_xyz=np.zeros(3), light=light)
-    w_white = tmp_mixer.fractions(np.array([1.0, 1.0, 1.0]))[:3]
-    y_white = float((w_white @ tmp_mixer.P)[1])
-    target_contrast = 35.0 if block_jitter <= 0.0 else (30.0 if block_group <= 2 else 31.5)
+    if n_prim == 1:
+        y_white = float(prim_lines[0][1])
+        target_contrast = 72.0 if block_jitter <= 0.0 else (60.0 if block_group <= 1 else 65.0)
+    else:
+        tmp_mixer = optics.Mixer(np.asarray(prim_lines, dtype=np.float64), dark_xyz=np.zeros(3), light=light)
+        w_white = tmp_mixer.fractions(np.array([1.0, 1.0, 1.0]))[:3]
+        y_white = float((w_white @ tmp_mixer.P)[1])
+        target_contrast = 35.0 if block_jitter <= 0.0 else (30.0 if block_group <= 2 else 31.5)
     dark_xyz = haze_dir * (y_white / max(float(haze_dir[1]) * (target_contrast - 1.0), 1e-18))
 
     out = []
@@ -238,8 +244,8 @@ def disc_canvas_grid(size, view_mm=60.0):
     return x, y, r, az
 
 
-def _resize_like_cartesian_job(img, r_fit, cell_um):
-    im = img.convert("RGB")
+def _resize_like_cartesian_job(img, r_fit, cell_um, binary=False):
+    im = img if (binary and img.mode == "1") else img.convert("RGB")
     w, h = im.size
     if cell_um and float(cell_um) > 0:
         max_short = int(round(2.0 * float(r_fit) * 1000.0 / float(cell_um)))
@@ -248,20 +254,31 @@ def _resize_like_cartesian_job(img, r_fit, cell_um):
             scale = max_short / float(short)
             w = max(2, int(round(w * scale)))
             h = max(2, int(round(h * scale)))
-            im = im.resize((w, h), Image.Resampling.LANCZOS)
+            resamp = Image.Resampling.NEAREST if im.mode == "1" else Image.Resampling.LANCZOS
+            im = im.resize((w, h), resamp)
     return im
 
 
-def sample_disc_cartesian(img, size, r_in, r_out, r_fit=None, mirror=False, rotate_turns=0.0, cell_um=50.0, view_mm=60.0):
+def sample_disc_cartesian(img, size, r_in, r_out, r_fit=None, mirror=False, rotate_turns=0.0, cell_um=50.0, view_mm=60.0,
+                          mono=False, binary=False, binary_method="threshold", threshold=128, invert=False):
     """Sample `img` onto a `(size, size)` disc grid using exact `geom.rs::MixMap::choose` coords.
 
     Returns `(rgb, active_mask, covered_mask)` where `active_mask = (r >= r_in) & (r < r_out)`
-    and `covered_mask` additionally requires falling inside the bilinear image domain.
+    and `covered_mask` additionally requires falling inside the image domain.
     """
     r_fit_eff = float(r_fit or r_out)
-    im = _resize_like_cartesian_job(img, r_fit_eff, cell_um)
-    arr = np.asarray(im, dtype=np.float64) / 255.0
-    h, w = arr.shape[:2]
+    im = _resize_like_cartesian_job(img, r_fit_eff, cell_um, binary=binary)
+    if binary:
+        bits = art.binarize_image(im, method=binary_method, threshold=threshold, invert=invert)
+        h, w = bits.shape
+    else:
+        arr = np.asarray(im, dtype=np.float64) / 255.0
+        if mono and invert:
+            arr = 1.0 - arr
+        if mono:
+            y = optics.srgb_to_linear(arr) @ optics.M_RGB2XYZ[1]
+            arr = np.repeat(optics.linear_to_srgb(np.clip(y, 0.0, 1.0))[..., None], 3, axis=-1)
+        h, w = arr.shape[:2]
 
     _x, _y, r, az = disc_canvas_grid(size, view_mm)
     active = (r >= r_in) & (r < r_out)
@@ -274,29 +291,38 @@ def sample_disc_cartesian(img, size, r_in, r_out, r_fit=None, mirror=False, rota
     ang = 2.0 * np.pi * (az[active] + float(rotate_turns))
     sx = r[active] * np.cos(ang) * (-1.0 if mirror else 1.0)
     sy = r[active] * np.sin(ang)
-    px = w * 0.5 + sx * scale - 0.5
-    py = h * 0.5 + sy * scale - 0.5
 
-    if w < 2 or h < 2:
-        inside = (px >= -0.5) & (py >= -0.5) & (px < w - 0.5) & (py < h - 0.5)
-        vals = np.zeros((active.sum(), 3), dtype=np.float64)
-        vals[inside] = arr[0, 0]
-    else:
-        inside = (px >= 0.0) & (py >= 0.0) & (px < w - 1) & (py < h - 1)
+    if binary:
+        px_i = np.floor(w * 0.5 + sx * scale).astype(np.int64)
+        py_i = np.floor(h * 0.5 + sy * scale).astype(np.int64)
+        inside = (px_i >= 0) & (py_i >= 0) & (px_i < w) & (py_i < h)
         vals = np.zeros((active.sum(), 3), dtype=np.float64)
         if inside.any():
-            pxi = px[inside]
-            pyi = py[inside]
-            x0 = np.floor(pxi).astype(np.int64)
-            y0 = np.floor(pyi).astype(np.int64)
-            fx = (pxi - x0)[:, None]
-            fy = (pyi - y0)[:, None]
-            vals[inside] = (
-                arr[y0, x0] * (1.0 - fx) * (1.0 - fy)
-                + arr[y0, x0 + 1] * fx * (1.0 - fy)
-                + arr[y0 + 1, x0] * (1.0 - fx) * fy
-                + arr[y0 + 1, x0 + 1] * fx * fy
-            )
+            bvals = bits[py_i[inside], px_i[inside]].astype(np.float64)[:, None]
+            vals[inside] = np.repeat(bvals, 3, axis=1)
+    else:
+        px = w * 0.5 + sx * scale - 0.5
+        py = h * 0.5 + sy * scale - 0.5
+        if w < 2 or h < 2:
+            inside = (px >= -0.5) & (py >= -0.5) & (px < w - 0.5) & (py < h - 0.5)
+            vals = np.zeros((active.sum(), 3), dtype=np.float64)
+            vals[inside] = arr[0, 0]
+        else:
+            inside = (px >= 0.0) & (py >= 0.0) & (px < w - 1) & (py < h - 1)
+            vals = np.zeros((active.sum(), 3), dtype=np.float64)
+            if inside.any():
+                pxi = px[inside]
+                pyi = py[inside]
+                x0 = np.floor(pxi).astype(np.int64)
+                y0 = np.floor(pyi).astype(np.int64)
+                fx = (pxi - x0)[:, None]
+                fy = (pyi - y0)[:, None]
+                vals[inside] = (
+                    arr[y0, x0] * (1.0 - fx) * (1.0 - fy)
+                    + arr[y0, x0 + 1] * fx * (1.0 - fy)
+                    + arr[y0 + 1, x0] * (1.0 - fx) * fy
+                    + arr[y0 + 1, x0 + 1] * fx * fy
+                )
     rgb[active] = vals
     covered[active] = inside
     return rgb, active, covered
@@ -348,10 +374,11 @@ def render_viewing_angle(frac_pts, az_turns, mixer, palette, K, cb_nm, light="pl
     block_group = max(1, int(phase.get("block_group", 1)))
     amp_all = (0.594 if block_jitter > 0.0 else 0.598) * art.DESIGNED_FRACTION
 
+    n_prim = len(palette) - 1
     cos_grid = np.linspace(0.0, 1.0, 256)
     f = np.linspace(0.02, 0.45, 1024) if block_jitter > 0.0 else None
-    raw_lut = np.zeros((256, 3, 3), dtype=np.float64)
-    for k, pat in enumerate(palette[:3]):
+    raw_lut = np.zeros((256, n_prim, 3), dtype=np.float64)
+    for k, pat in enumerate(palette[:n_prim]):
         if block_jitter > 0.0:
             l_cell = WOBBLE_CBS * block_group
             p_line = np.sinc((f - 1.0 / pat["period_cb"]) * l_cell) ** 2
@@ -372,7 +399,7 @@ def render_viewing_angle(frac_pts, az_turns, mixer, palette, K, cb_nm, light="pl
                     raw_lut[i, k] = optics.line_xyz(pat["period_cb"], amp_all, k_eff, cb_nm, light)
 
     p_lut = np.zeros_like(raw_lut)
-    for k in range(3):
+    for k in range(n_prim):
         ref_y = float(raw_lut[-1, k, 1])
         if ref_y > 1e-18:
             p_lut[:, k, :] = raw_lut[:, k, :] * (float(mixer.P[k, 1]) / ref_y)
@@ -387,9 +414,14 @@ def render_viewing_angle(frac_pts, az_turns, mixer, palette, K, cb_nm, light="pl
     p_px = p_lut[i0] * (1.0 - t[:, None, None]) + p_lut[i0 + 1] * t[:, None, None]
     d_px = dark_lut[i0] * (1.0 - t[:, None]) + dark_lut[i0 + 1] * t[:, None]
 
-    a_chr = frac_pts[:, :3] ** mixer.gamma
+    a_chr = frac_pts[:, :n_prim] ** mixer.gamma
     xyz = np.einsum("nk,nkc->nc", a_chr, p_px - d_px[:, None, :]) + d_px
-    lin = (xyz @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T / mixer.scale
+    if getattr(mixer, "is_mono", False):
+        ref_rgb = (mixer.P[0] @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T
+        scale_disp = 1.0 / max(float(ref_rgb.max()), 1e-18)
+        lin = (xyz @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T * scale_disp
+    else:
+        lin = (xyz @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T / mixer.scale
     return optics.linear_to_srgb(lin)
 
 
@@ -417,6 +449,7 @@ def evaluate_disc(
     gamut_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
     view_img = _base_disc_canvas(r, data_ring_mm=data_ring_mm, meta_ring_mm=meta_ring_mm)
 
+    is_mono = getattr(mixer, "is_mono", False)
     n_active = int(active_mask.sum())
     if n_active == 0:
         stats = dict(
@@ -426,36 +459,44 @@ def evaluate_disc(
             max_gamut_clip_srgb=0.0,
             mean_abs_err_srgb=0.0,
             p95_abs_err_srgb=0.0,
-            mean_area_fractions=[0.0, 0.0, 0.0, 1.0],
+            mean_area_fractions=[0.0, 1.0] if is_mono else [0.0, 0.0, 0.0, 1.0],
         )
         return dict(target=target_img, predict=predict_img, gamut=gamut_img, view=view_img, stats=stats)
 
     pts = target_rgb[active_mask]
     cov_pts = covered_mask[active_mask]
     lin_pts = optics.srgb_to_linear(pts)
-    raw_a = mixer._raw(lin_pts) * mixer.scale
-    oog_pts = cov_pts & ((raw_a.min(axis=-1) < -1e-4) | (raw_a.sum(axis=-1) > 1.0 + 1e-4))
-
     frac_pts = mixer.fractions(pts)
-    pred_pts = mixer.render(frac_pts[..., :3])
-    # Unclipped ideal display prediction (with the same dark haze) to isolate gamut-clipping delta
-    unclipped_xyz = raw_a @ (mixer.P - mixer.dark) + mixer.dark
-    unclipped_lin = (unclipped_xyz @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T / mixer.scale
-    unclipped_pts = optics.linear_to_srgb(unclipped_lin)
-    clip_err = np.abs(pred_pts - unclipped_pts).max(axis=-1)
+
+    if is_mono:
+        oog_pts = np.zeros(len(pts), dtype=bool)
+        pred_pts = mixer.render(frac_pts[..., :1])
+        clip_err = np.zeros(len(pts), dtype=np.float64)
+        luma = (0.2126 * lin_pts[:, 0] + 0.7152 * lin_pts[:, 1] + 0.0722 * lin_pts[:, 2])[:, None]
+        diag_pts = optics.linear_to_srgb(np.repeat(luma * 0.85, 3, axis=-1))
+        diag_pts[~cov_pts] = np.array([0.55, 0.38, 0.10])
+    else:
+        raw_a = mixer._raw(lin_pts) * mixer.scale
+        oog_pts = cov_pts & ((raw_a.min(axis=-1) < -1e-4) | (raw_a.sum(axis=-1) > 1.0 + 1e-4))
+        pred_pts = mixer.render(frac_pts[..., :3])
+        # Unclipped ideal display prediction (with the same dark haze) to isolate gamut-clipping delta
+        unclipped_xyz = raw_a @ (mixer.P - mixer.dark) + mixer.dark
+        unclipped_lin = (unclipped_xyz @ np.linalg.inv(mixer.A).T) @ optics.M_XYZ2RGB.T / mixer.scale
+        unclipped_pts = optics.linear_to_srgb(unclipped_lin)
+        clip_err = np.abs(pred_pts - unclipped_pts).max(axis=-1)
+
+        # Gamut & coverage diagnostic: dim in-gamut context, blend OOG smoothly by clipping severity, uncovered in amber
+        luma = (0.2126 * lin_pts[:, 0] + 0.7152 * lin_pts[:, 1] + 0.0722 * lin_pts[:, 2])[:, None]
+        diag_pts = optics.linear_to_srgb(np.repeat(luma * 0.35, 3, axis=-1))
+        if oog_pts.any():
+            sev = np.clip(clip_err[oog_pts] / 0.15, 0.0, 1.0)[:, None]
+            magenta = np.array([[1.0, 0.15, 0.55]])
+            diag_pts[oog_pts] = diag_pts[oog_pts] * (1.0 - sev) + magenta * sev
+        diag_pts[~cov_pts] = np.array([0.55, 0.38, 0.10])
 
     err = np.abs(pred_pts - pts)
     target_img[active_mask] = pts
     predict_img[active_mask] = pred_pts
-
-    # Gamut & coverage diagnostic: dim in-gamut context, blend OOG smoothly by clipping severity, uncovered in amber
-    luma = (0.2126 * lin_pts[:, 0] + 0.7152 * lin_pts[:, 1] + 0.0722 * lin_pts[:, 2])[:, None]
-    diag_pts = optics.linear_to_srgb(np.repeat(luma * 0.35, 3, axis=-1))
-    if oog_pts.any():
-        sev = np.clip(clip_err[oog_pts] / 0.15, 0.0, 1.0)[:, None]
-        magenta = np.array([[1.0, 0.15, 0.55]])
-        diag_pts[oog_pts] = diag_pts[oog_pts] * (1.0 - sev) + magenta * sev
-    diag_pts[~cov_pts] = np.array([0.55, 0.38, 0.10])
     gamut_img[active_mask] = diag_pts
 
     view_pts = render_viewing_angle(frac_pts, az[active_mask], mixer, palette, K, cb_nm, light, phase, view_deg)
