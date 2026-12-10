@@ -308,6 +308,18 @@ def _render_text(mask, text, r0, c0, scale_r, scale_c, val=True):
         cur_c += 6 * sc
 
 
+def _stamp_label_um(mask, text, cx_um, cy_um, max_w_um, max_h_um, row_px_um, col_px_um, val=True):
+    """Stamp centered 5x7 text sized in physical um with uniform square-dot aspect ratio."""
+    w_units = max(1, len(text) * 6 - 1)
+    h_units = 7
+    dot_um = min(max_w_um / w_units, max_h_um / h_units)
+    sr = max(1, int(round(dot_um / max(row_px_um, 1e-9))))
+    sc = max(1, int(round(dot_um / max(col_px_um, 1e-9))))
+    r0 = int(round(cy_um / max(row_px_um, 1e-9) - 0.5 * h_units * sr))
+    c0 = int(round(cx_um / max(col_px_um, 1e-9) - 0.5 * w_units * sc))
+    _render_text(mask, text, r0, c0, sr, sc, val=val)
+
+
 def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
     """Build polar map `(data_bytes, map_kind, nr, nt, repeat)` for a Section B/C mono band."""
     from PIL import Image
@@ -355,6 +367,118 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
             if sel.any():
                 bits[sel, 0] = (np.floor((r_um[sel] - y0) / hp).astype(np.int64) % 2) == 0
         return art.pack_bits(bits), "polar-bit", nr, 1, 1
+
+    if kind in ("mono-angle-bars", "mono-angle-checker"):
+        pitch_um = float(geo["track_pitch_um"])
+        dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+        nr = int(np.clip(round(dr_um / (2.0 * pitch_um)), 32, 4096))
+        nt = int(np.clip(np.ceil(sector_arc_um / (0.25 * dc_um)), 240, 16384))
+        r_um = (np.arange(nr) + 0.5) / nr * dr_um
+        a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
+        row_px_um = dr_um / nr
+        col_px_um = sector_arc_um / nt
+        bits = np.zeros((nr, nt), dtype=bool)
+
+        if kind == "mono-angle-bars":
+            angles_deg = tuple(range(0, 91, 5))
+            m_left = sector_arc_um * 0.045
+            m_right = sector_arc_um * 0.020
+            col_span = (sector_arc_um - m_left - m_right) / len(angles_deg)
+            r_lbl_end = 0.15 * dr_um
+            for i, deg in enumerate(angles_deg):
+                cx_um = m_left + (i + 0.5) * col_span
+                _stamp_label_um(
+                    bits, str(deg), cx_um, 0.5 * r_lbl_end,
+                    0.72 * col_span, 0.72 * r_lbl_end, row_px_um, col_px_um, val=True,
+                )
+
+            rows_spec = (
+                (2.0 * dc_um, "10", 200.0, 0.17, 0.49),
+                (dc_um, "5", 160.0, 0.50, 0.75),
+                (0.5 * dc_um, "2.5", 140.0, 0.76, 0.98),
+            )
+            for _hp, lbl, _len, y0_f, y1_f in rows_spec:
+                _stamp_label_um(
+                    bits, lbl, 0.5 * m_left, 0.5 * (y0_f + y1_f) * dr_um,
+                    0.78 * m_left, min(150.0, 0.50 * (y1_f - y0_f) * dr_um), row_px_um, col_px_um, val=True,
+                )
+
+            for i, deg in enumerate(angles_deg):
+                cx_um = m_left + (i + 0.5) * col_span
+                col_x0 = m_left + (i + 0.06) * col_span
+                col_x1 = m_left + (i + 0.94) * col_span
+                theta = np.deg2rad(deg)
+                cos_t = float(np.cos(theta))
+                sin_t = float(np.sin(theta))
+                for hp, _lbl, line_len_um, y0_f, y1_f in rows_spec:
+                    slot_y0 = y0_f * dr_um
+                    slot_y1 = y1_f * dr_um
+                    cy_um = 0.5 * (slot_y0 + slot_y1)
+                    W = 19.0 * hp
+                    L = max(W, line_len_um)
+                    half_x = 0.5 * (W * abs(sin_t) + L * abs(cos_t)) + col_px_um
+                    half_y = 0.5 * (W * abs(cos_t) + L * abs(sin_t)) + row_px_um
+                    r0 = int(np.searchsorted(r_um, max(slot_y0, cy_um - half_y), side="left"))
+                    r1 = int(np.searchsorted(r_um, min(slot_y1, cy_um + half_y), side="right"))
+                    c0 = int(np.searchsorted(a_um, max(col_x0, cx_um - half_x), side="left"))
+                    c1 = int(np.searchsorted(a_um, min(col_x1, cx_um + half_x), side="right"))
+                    if r1 <= r0 or c1 <= c0:
+                        continue
+                    dx = a_um[c0:c1][None, :] - cx_um
+                    dy = cy_um - r_um[r0:r1][:, None]
+                    u = -dx * sin_t + dy * cos_t
+                    v = dx * cos_t + dy * sin_t
+                    u_pos = u + 0.5 * W
+                    in_box = (u_pos >= 0.0) & (u_pos < W) & (np.abs(v) <= 0.5 * L)
+                    bits[r0:r1, c0:c1] |= in_box & ((np.floor(u_pos / hp).astype(np.int64) % 2) == 0)
+            return art.pack_bits(bits[::-1]), "polar-bit", nr, nt, repeat
+
+        # kind == "mono-angle-checker"
+        angles_deg = tuple(range(0, 46, 5))
+        m_left = sector_arc_um * 0.045
+        m_right = sector_arc_um * 0.025
+        col_span = (sector_arc_um - m_left - m_right) / len(angles_deg)
+        col_gap = col_span * 0.08
+        r_lbl_end = 0.16 * dr_um
+        for i, deg in enumerate(angles_deg):
+            cx_um = m_left + (i + 0.5) * col_span
+            _stamp_label_um(
+                bits, str(deg), cx_um, 0.5 * r_lbl_end,
+                0.72 * col_span, 0.72 * r_lbl_end, row_px_um, col_px_um, val=True,
+            )
+
+        checker_pitches = ((20.0, "20"), (2.0 * dc_um, "10"), (dc_um, "5"), (0.5 * dc_um, "2.5"))
+        row_span = (0.96 - 0.18) * dr_um / len(checker_pitches)
+        row_gap = row_span * 0.10
+        for k, (hp, lbl) in enumerate(checker_pitches):
+            ry0 = 0.18 * dr_um + k * row_span + row_gap
+            ry1 = 0.18 * dr_um + (k + 1) * row_span - row_gap
+            cy_um = 0.5 * (ry0 + ry1)
+            _stamp_label_um(
+                bits, lbl, 0.5 * m_left, cy_um,
+                0.78 * m_left, min(150.0, 0.55 * (ry1 - ry0)), row_px_um, col_px_um, val=True,
+            )
+            r0 = int(np.searchsorted(r_um, ry0, side="left"))
+            r1 = int(np.searchsorted(r_um, ry1, side="right"))
+            if r1 <= r0:
+                continue
+            dy = cy_um - r_um[r0:r1][:, None]
+            for i, deg in enumerate(angles_deg):
+                x0 = m_left + i * col_span + col_gap
+                x1 = m_left + (i + 1) * col_span - col_gap
+                c0 = int(np.searchsorted(a_um, x0, side="left"))
+                c1 = int(np.searchsorted(a_um, x1, side="right"))
+                if c1 <= c0:
+                    continue
+                cx_um = 0.5 * (x0 + x1)
+                dx = a_um[c0:c1][None, :] - cx_um
+                theta = np.deg2rad(deg)
+                cos_t = float(np.cos(theta))
+                sin_t = float(np.sin(theta))
+                u = dx * cos_t + dy * sin_t
+                v = -dx * sin_t + dy * cos_t
+                bits[r0:r1, c0:c1] = ((np.floor(u / hp).astype(np.int64) + np.floor(v / hp).astype(np.int64)) % 2) == 0
+        return art.pack_bits(bits[::-1]), "polar-bit", nr, nt, repeat
 
     nr = int(np.clip(round(dr_um / 2.0), 32, 1024))
     nt = int(np.clip(np.ceil(sector_arc_um / 1.25), 240, 8192))
@@ -489,7 +613,8 @@ def mono_bands(
         ("C", "scale + tangential bars (80..2.57 um)", 1.2, ("mono-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "radial fine rings (40..0.64 um)", 1.2, ("mono-rings",), MONO_DIV, {}, None, MARK_STEP_TURNS,
          dict(palette=pal_main, color_blocks=1, repeat=1)),
-        ("C", "2D checkerboards (80..2.57 um)", 1.0, ("mono-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "angled 10-line sets (0..90 deg, 5 deg)", 1.5, ("mono-angle-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "rotated checkerboards (0..45 deg, 5 deg)", 1.4, ("mono-angle-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "Siemens star + pos/neg microtext", 1.4, ("mono-star-text",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
     ]
     post_c = [
@@ -696,7 +821,7 @@ def _display_colour(b, palette, K, cb_nm):
     if kind in ("mono-wedge", "mono-ramp-r2", "mono-ramp-fs"):
         c = line(K * cb_nm * pal[0]["period_cb"])
         return tuple(int(round(0.55 * v + 0.45 * 32)) for v in c)
-    if kind in ("mono-bars", "mono-rings", "mono-checker", "mono-star-text"):
+    if kind in ("mono-bars", "mono-rings", "mono-checker", "mono-angle-bars", "mono-angle-checker", "mono-star-text"):
         c = line(K * cb_nm * pal[0]["period_cb"])
         return tuple(int(round(0.75 * v + 0.25 * 32)) for v in c)
     return (30, 30, 34)

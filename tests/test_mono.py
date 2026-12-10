@@ -212,7 +212,10 @@ def test_mono_card_plan_and_miniature_build(tmp_path):
         block_end = [d for k, d in enumerate(v["variant_diff_bits"]) if k % 4 in (0, 1)]
         assert max(block_end) == 0, (b["name"], v["variant_diff_bits"])
     c_bands = [b for b in info["bands"] if b["section"] == "C"]
-    assert len(c_bands) == 4
+    assert len(c_bands) == 5
+    assert {b["content"][0] for b in c_bands} == {
+        "mono-bars", "mono-rings", "mono-angle-bars", "mono-angle-checker", "mono-star-text"
+    }
     for b in c_bands:
         assert b["job"]["map"]["kind"] == "polar-bit"
         assert {p["name"] for p in b["verify"]["patterns"]} == {"L555", "K"}
@@ -356,4 +359,127 @@ def test_mono_card_text_orientation_upright():
     char_y = char_y[ry[0]: ry[-1] + 1]
     mid_c = char_y.shape[1] // 2
     assert char_y[0, mid_c] == 0 and char_y[-1, mid_c] == 1
+
+
+def test_mono_card_angled_lines_and_checkerboards():
+    geo = runner.NOMINAL_GEOMETRY
+    dc_um = card.WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+
+    def unpack_top_down(kind, r_in_mm, r_out_mm):
+        data, mkind, nr, nt, rep = card._mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12)
+        assert mkind == "polar-bit" and rep == 12
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="big")[: nr * nt].reshape(nr, nt).astype(bool)
+        dr_um = (r_out_mm - r_in_mm) * 1000.0
+        sector_arc_um = 2.0 * np.pi * (0.5 * (r_in_mm + r_out_mm)) * 1000.0 / rep
+        # polar row 0 is r_in (bottom at 12 o'clock); top_down row 0 is r_out (top/outer)
+        return bits, bits[::-1], nr, nt, dr_um, sector_arc_um
+
+    def count_runs(arr):
+        padded = np.concatenate(([False], np.asarray(arr, dtype=bool), [False]))
+        return int(np.count_nonzero(np.diff(padded.astype(np.int8)) == 1))
+
+    # 1) mono-angle-bars: 19 angles (0..90 deg, step 5), exact 10 bright lines per set
+    bits_ab, top_ab, nr_ab, nt_ab, dr_ab, arc_ab = unpack_top_down("mono-angle-bars", 36.92, 38.42)
+    assert dr_ab / nr_ab <= 0.65 and arc_ab / nt_ab <= 1.35
+    # Top label band sits at outer radius (top of top_ab -> high ri in raw bits_ab)
+    assert top_ab[: int(0.15 * nr_ab)].mean() > 0.005
+    assert bits_ab[int(0.85 * nr_ab):].mean() > 0.005
+
+    m_left = arc_ab * 0.045
+    m_right = arc_ab * 0.020
+    col_span = (arc_ab - m_left - m_right) / 19.0
+    cy0 = 0.33 * dr_ab
+    hp0 = 2.0 * dc_um
+
+    def sample_ab(x_pts, y_pts):
+        ri = np.clip(np.round(y_pts / dr_ab * nr_ab - 0.5).astype(int), 0, nr_ab - 1)
+        ci = np.clip(np.round(x_pts / arc_ab * nt_ab - 0.5).astype(int), 0, nt_ab - 1)
+        return top_ab[ri, ci]
+
+    # Col 0 (0 deg: horizontal lines along track): vertical slice has 10 runs, horizontal slice is continuous >= 180 um
+    cx0 = m_left + 0.5 * col_span
+    ys0 = np.linspace(cy0 - 150.0, cy0 + 150.0, 601)
+    prof0_v = sample_ab(np.full_like(ys0, cx0), ys0)
+    assert count_runs(prof0_v) == 10
+    y_bright0 = ys0[np.nonzero(prof0_v)[0][0]]
+    xs0 = np.linspace(cx0 - 150.0, cx0 + 150.0, 601)
+    prof0_h = sample_ab(xs0, np.full_like(xs0, y_bright0))
+    assert prof0_h.sum() * (300.0 / 600.0) >= 180.0
+
+    # Col 18 (90 deg: vertical lines perpendicular to track): horizontal slice has 10 runs, vertical slice >= 180 um
+    cx18 = m_left + 18.5 * col_span
+    xs18 = np.linspace(cx18 - 150.0, cx18 + 150.0, 601)
+    prof18_h = sample_ab(xs18, np.full_like(xs18, cy0))
+    assert count_runs(prof18_h) == 10
+    x_bright18 = xs18[np.nonzero(prof18_h)[0][0]]
+    ys18 = np.linspace(cy0 - 150.0, cy0 + 150.0, 601)
+    prof18_v = sample_ab(np.full_like(ys18, x_bright18), ys18)
+    assert prof18_v.sum() * (300.0 / 600.0) >= 180.0
+
+    # Col 9 (45 deg): perpendicular diagonal slice (u = t, v = 0 -> dx = -t/sqrt(2), dy = -t/sqrt(2)) has 10 runs
+    cx9 = m_left + 9.5 * col_span
+    ts9 = np.linspace(-130.0, 130.0, 801)
+    inv_sqrt2 = 1.0 / np.sqrt(2.0)
+    prof9_perp = sample_ab(cx9 - ts9 * inv_sqrt2, cy0 - ts9 * inv_sqrt2)
+    assert count_runs(prof9_perp) == 10
+    # And a line along v (parallel to 45 deg stripe near center u = -0.5*W + 0.5*hp0) stays continuously bright >= 170 um
+    u_line = -9.5 * hp0 + 0.5 * hp0
+    vs9 = np.linspace(-95.0, 95.0, 401)
+    prof9_par = sample_ab(cx9 + (vs9 - u_line) * inv_sqrt2, cy0 - (vs9 + u_line) * inv_sqrt2)
+    assert prof9_par.mean() > 0.90
+
+    # Miniature height check
+    d_mini_b, mk_mb, nr_mb, nt_mb, _ = card._mono_res_target("mono-angle-bars", 24.70, 24.708, geo, repeat=12)
+    assert mk_mb == "polar-bit"
+    b_mb = np.unpackbits(np.frombuffer(d_mini_b, dtype=np.uint8), bitorder="big")[: nr_mb * nt_mb]
+    assert b_mb.any() and not b_mb.all()
+
+    # 2) mono-angle-checker: 10 angles (0..45 deg, step 5)
+    bits_ac, top_ac, nr_ac, nt_ac, dr_ac, arc_ac = unpack_top_down("mono-angle-checker", 38.42, 39.82)
+    assert dr_ac / nr_ac <= 0.65 and arc_ac / nt_ac <= 1.35
+    assert top_ac[: int(0.16 * nr_ac)].mean() > 0.005
+    assert bits_ac[int(0.84 * nr_ac):].mean() > 0.005
+
+    m_left_c = arc_ac * 0.045
+    m_right_c = arc_ac * 0.025
+    col_span_c = (arc_ac - m_left_c - m_right_c) / 10.0
+    col_gap_c = col_span_c * 0.08
+    row_span_c = (0.96 - 0.18) * dr_ac / 4.0
+    row_gap_c = row_span_c * 0.10
+    ry0_c = 0.18 * dr_ac + row_gap_c
+    ry1_c = 0.18 * dr_ac + row_span_c - row_gap_c
+    cy_c = 0.5 * (ry0_c + ry1_c)
+    hp_c = 20.0
+
+    def sample_ac(x_pts, y_pts):
+        ri = np.clip(np.round(y_pts / dr_ac * nr_ac - 0.5).astype(int), 0, nr_ac - 1)
+        ci = np.clip(np.round(x_pts / arc_ac * nt_ac - 0.5).astype(int), 0, nt_ac - 1)
+        return top_ac[ri, ci]
+
+    # Col 0 (0 deg) and Col 9 (45 deg)
+    for col_i, deg in ((0, 0.0), (9, 45.0)):
+        x0_c = m_left_c + col_i * col_span_c + col_gap_c
+        x1_c = m_left_c + (col_i + 1) * col_span_c - col_gap_c
+        cx_c = 0.5 * (x0_c + x1_c)
+        # Central patch fill fraction in (0.45, 0.55)
+        gx = np.linspace(cx_c - 100.0, cx_c + 100.0, 121)
+        gy = np.linspace(cy_c - 60.0, cy_c + 60.0, 81)
+        xg, yg = np.meshgrid(gx, gy)
+        fill = sample_ac(xg.ravel(), yg.ravel()).mean()
+        assert 0.45 < fill < 0.55, (deg, fill)
+        # Sampling along rotated +u axis with step hp_c alternates with >= 90% flip rate
+        th = np.deg2rad(deg)
+        ks = np.arange(-4, 5)
+        u_pts = (ks + 0.5) * hp_c
+        v_off = 0.5 * hp_c
+        px = cx_c + u_pts * np.cos(th) - v_off * np.sin(th)
+        py = cy_c - u_pts * np.sin(th) - v_off * np.cos(th)
+        vals = sample_ac(px, py)
+        flips = np.mean(vals[1:] != vals[:-1])
+        assert flips >= 0.90, (deg, vals, flips)
+
+    d_mini_c, mk_mc, nr_mc, nt_mc, _ = card._mono_res_target("mono-angle-checker", 24.70, 24.708, geo, repeat=12)
+    assert mk_mc == "polar-bit"
+    b_mc = np.unpackbits(np.frombuffer(d_mini_c, dtype=np.uint8), bitorder="big")[: nr_mc * nt_mc]
+    assert b_mc.any() and not b_mc.all()
 
