@@ -327,6 +327,8 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
     r_mid = 0.5 * (r_in_mm + r_out_mm)
     dr_um = max((r_out_mm - r_in_mm) * 1000.0, 1.0)
     sector_arc_um = 2.0 * np.pi * r_mid * 1000.0 / max(1, repeat)
+    pitch_um = float(geometry.Spiral(geo).pitch(r_mid)) * 1000.0
+    dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
 
     if kind == "mono-wedge":
         steps = np.floor(np.arange(16) / 15.0 * 255.0 + 0.5).astype(np.uint8)
@@ -343,8 +345,8 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
 
     if kind == "mono-ramp-fs":
         cell_um = max(1, WOBBLE_CBS) * float(geo["cb_nm"]) * 1e-3
-        nr = int(np.clip(round(dr_um / cell_um), 8, 96))
-        nt = int(np.clip(np.ceil(sector_arc_um / cell_um), 128, 1024))
+        nr = int(np.clip(round(dr_um / cell_um), 8, 512))
+        nt = int(np.clip(np.ceil(sector_arc_um / cell_um), 128, 8192))
         x = (np.arange(nt) + 0.5) / nt
         t = np.clip((x - 0.1) / 0.8, 0.0, 1.0)
         ramp = np.repeat((t * 255.0 + 0.5).astype(np.uint8)[None, :], nr, axis=0)
@@ -352,7 +354,6 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
         return art.pack_bits(bits), "polar-bit", nr, nt, repeat
 
     if kind == "mono-rings":
-        pitch_um = float(geo["track_pitch_um"])
         nr = max(16, int(round(dr_um / pitch_um)))
         half_periods = (40.0, 20.0, 10.0, 5.0, 2.5, 1.28, 0.64)
         n_grp = len(half_periods)
@@ -369,12 +370,12 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
         return art.pack_bits(bits), "polar-bit", nr, 1, 1
 
     if kind in ("mono-angle-bars", "mono-angle-checker"):
-        pitch_um = float(geo["track_pitch_um"])
-        dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
-        nr = int(np.clip(round(dr_um / (2.0 * pitch_um)), 32, 4096))
-        nt = int(np.clip(np.ceil(sector_arc_um / (0.25 * dc_um)), 240, 16384))
+        nr = int(np.clip(round(dr_um / pitch_um), 32, 16384))
+        nt = int(np.clip(np.ceil(sector_arc_um / (0.125 * dc_um)), 240, 65536))
         r_um = (np.arange(nr) + 0.5) / nr * dr_um
         a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
+        r_row_mm = r_out_mm - r_um * 1e-3
+        r_scale_all = r_row_mm / max(r_mid, 1e-6)
         row_px_um = dr_um / nr
         col_px_um = sector_arc_um / nt
         bits = np.zeros((nr, nt), dtype=bool)
@@ -416,7 +417,7 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                     cy_um = 0.5 * (slot_y0 + slot_y1)
                     W = 19.0 * hp
                     L = max(W, line_len_um)
-                    half_x = 0.5 * (W * abs(sin_t) + L * abs(cos_t)) + col_px_um
+                    half_x = (0.5 * (W * abs(sin_t) + L * abs(cos_t)) + col_px_um) * (r_mid / max(r_in_mm, 1e-6))
                     half_y = 0.5 * (W * abs(cos_t) + L * abs(sin_t)) + row_px_um
                     r0 = int(np.searchsorted(r_um, max(slot_y0, cy_um - half_y), side="left"))
                     r1 = int(np.searchsorted(r_um, min(slot_y1, cy_um + half_y), side="right"))
@@ -424,7 +425,7 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                     c1 = int(np.searchsorted(a_um, min(col_x1, cx_um + half_x), side="right"))
                     if r1 <= r0 or c1 <= c0:
                         continue
-                    dx = a_um[c0:c1][None, :] - cx_um
+                    dx = (a_um[c0:c1][None, :] - cx_um) * r_scale_all[r0:r1, None]
                     dy = cy_um - r_um[r0:r1][:, None]
                     u = -dx * sin_t + dy * cos_t
                     v = dx * cos_t + dy * sin_t
@@ -463,6 +464,7 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
             if r1 <= r0:
                 continue
             dy = cy_um - r_um[r0:r1][:, None]
+            r_scale = r_scale_all[r0:r1, None]
             for i, deg in enumerate(angles_deg):
                 x0 = m_left + i * col_span + col_gap
                 x1 = m_left + (i + 1) * col_span - col_gap
@@ -471,7 +473,7 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                 if c1 <= c0:
                     continue
                 cx_um = 0.5 * (x0 + x1)
-                dx = a_um[c0:c1][None, :] - cx_um
+                dx = (a_um[c0:c1][None, :] - cx_um) * r_scale
                 theta = np.deg2rad(deg)
                 cos_t = float(np.cos(theta))
                 sin_t = float(np.sin(theta))
@@ -480,16 +482,20 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                 bits[r0:r1, c0:c1] = ((np.floor(u / hp).astype(np.int64) + np.floor(v / hp).astype(np.int64)) % 2) == 0
         return art.pack_bits(bits[::-1]), "polar-bit", nr, nt, repeat
 
-    nr = int(np.clip(round(dr_um / 2.0), 32, 1024))
-    nt = int(np.clip(np.ceil(sector_arc_um / 1.25), 240, 8192))
-    r_um = (np.arange(nr) + 0.5) / nr * dr_um
-    a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
-    dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
     pitches = (80.0, 40.0, 20.0, 2.0 * dc_um, dc_um, 0.5 * dc_um)
     labels = ("80", "40", "20", "10", "5", "2.5")
-    bits = np.zeros((nr, nt), dtype=bool)
 
     if kind in ("mono-bars", "mono-checker"):
+        if kind == "mono-bars":
+            nr = int(np.clip(round(dr_um / 2.0), 32, 2048))
+            nt = int(np.clip(np.ceil(sector_arc_um / (0.0625 * dc_um)), 240, 131072))
+        else:
+            nr = int(np.clip(round(dr_um / (2.0 * pitch_um)), 32, 8192))
+            nt = int(np.clip(np.ceil(sector_arc_um / (0.125 * dc_um)), 240, 65536))
+        r_um = (np.arange(nr) + 0.5) / nr * dr_um
+        a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
+        r_row_mm = (r_out_mm - r_um * 1e-3) if kind == "mono-bars" else (r_in_mm + r_um * 1e-3)
+        bits = np.zeros((nr, nt), dtype=bool)
         m_arc = sector_arc_um * 0.08
         col_span = (sector_arc_um - 2.0 * m_arc) / len(pitches)
         col_gap = col_span * 0.10
@@ -501,6 +507,7 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
             c_idx = np.nonzero((a_um >= x0) & (a_um < x1))[0]
             if c_idx.size == 0:
                 continue
+            cx_col = 0.5 * (x0 + x1)
             if kind == "mono-bars":
                 r_lbl_end = 0.30 * dr_um
                 r_bar_start = 0.36 * dr_um
@@ -514,34 +521,51 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                 _render_text(bits, lbl, char_r0, char_c0, sr, sc, val=True)
                 r_idx = np.nonzero((r_um >= r_bar_start) & (r_um < r_bar_end))[0]
                 if r_idx.size > 0:
-                    pat = (np.floor((a_um[c_idx] - x0) / hp).astype(np.int64) % 2) == 0
-                    bits[r_idx[:, None], c_idx[None, :]] = pat[None, :]
+                    dx_phys = (a_um[c_idx][None, :] - cx_col) * (r_row_mm[r_idx, None] / max(r_mid, 1e-6))
+                    bits[r_idx[:, None], c_idx[None, :]] = (
+                        np.floor((dx_phys + 0.5 * (x1 - x0)) / hp).astype(np.int64) % 2
+                    ) == 0
             else:
                 r_idx = np.nonzero((r_um >= 0.08 * dr_um) & (r_um < 0.92 * dr_um))[0]
                 if r_idx.size > 0:
+                    dx_phys = (a_um[c_idx][None, :] - cx_col) * (r_row_mm[r_idx, None] / max(r_mid, 1e-6))
                     rr = np.floor((r_um[r_idx] - 0.08 * dr_um) / hp).astype(np.int64)[:, None]
-                    cc = np.floor((a_um[c_idx] - x0) / hp).astype(np.int64)[None, :]
+                    cc = np.floor((dx_phys + 0.5 * (x1 - x0)) / hp).astype(np.int64)
                     bits[r_idx[:, None], c_idx[None, :]] = ((rr + cc) % 2) == 0
         # `bits` is drawn top-down (row 0 = top/outer), whereas polar map row 0 is `r_in` (bottom at 12 o'clock).
         return art.pack_bits(bits[::-1] if kind == "mono-bars" else bits), "polar-bit", nr, nt, repeat
 
     if kind == "mono-star-text":
+        nr = int(np.clip(round(dr_um / (2.0 * pitch_um)), 32, 8192))
+        nt = int(np.clip(np.ceil(sector_arc_um / (0.125 * dc_um)), 240, 65536))
+        r_um = (np.arange(nr) + 0.5) / nr * dr_um
+        a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
+        r_row_mm = r_out_mm - r_um * 1e-3
+        bits = np.zeros((nr, nt), dtype=bool)
+        row_px_um = dr_um / nr
+        col_px_um = sector_arc_um / nt
+
         # Left half: 36-spoke circular Siemens star in physical um coordinates
         cx_um = sector_arc_um * 0.28
         cy_um = dr_um * 0.50
         r_star = min(dr_um * 0.44, sector_arc_um * 0.20)
-        dy = r_um[:, None] - cy_um
-        dx = a_um[None, :] - cx_um
-        rad = np.hypot(dx, dy)
-        ang = (np.arctan2(dy, dx) / (2.0 * np.pi)) % 1.0
-        in_star = (rad <= r_star) & (rad >= min(12.0, r_star * 0.05))
-        bits[in_star] = (np.floor(ang[in_star] * 72.0).astype(np.int64) % 2) == 0
+        half_x_s = (r_star + col_px_um) * (r_mid / max(r_in_mm, 1e-6))
+        r0 = int(np.searchsorted(r_um, cy_um - r_star - row_px_um, side="left"))
+        r1 = int(np.searchsorted(r_um, cy_um + r_star + row_px_um, side="right"))
+        c0 = int(np.searchsorted(a_um, cx_um - half_x_s, side="left"))
+        c1 = int(np.searchsorted(a_um, cx_um + half_x_s, side="right"))
+        if r1 > r0 and c1 > c0:
+            dy = r_um[r0:r1, None] - cy_um
+            dx = (a_um[None, c0:c1] - cx_um) * (r_row_mm[r0:r1, None] / max(r_mid, 1e-6))
+            rad = np.hypot(dx, dy)
+            ang = (np.arctan2(dy, dx) / (2.0 * np.pi)) % 1.0
+            in_star = (rad <= r_star) & (rad >= min(12.0, r_star * 0.05))
+            sub = bits[r0:r1, c0:c1]
+            sub[in_star] = (np.floor(ang[in_star] * 72.0).astype(np.int64) % 2) == 0
 
-        # Right half: positive (top) and negative (bottom) microtext + 1-block / 2-block hairlines
+        # Right half: positive (top) and negative (bottom) microtext
         rx0 = int(round(nt * 0.52))
         rx1 = int(round(nt * 0.94))
-        row_px_um = dr_um / nr
-        col_px_um = sector_arc_um / nt
         # Top half (positive bright text on dark)
         sr_big = max(1, int(round(0.16 * dr_um / (7 * row_px_um))))
         sc_big = max(1, int(round(sr_big * row_px_um / col_px_um)))
@@ -594,9 +618,9 @@ def mono_bands(
          dict(palette=pal_main)),
         ("A", "L570, bg=2 (10.3 um)", 0.6, ("pattern", 0), MONO_DIV, {}, 2, MARK_STEP_TURNS,
          dict(palette=art.mono_patterns_for(K, 570.0, dark_period, cb_nm))),
-        ("A", "K dark 7.0 cb (313 nm)", 0.6, ("pattern", 1), MONO_DIV, {}, 3, MARK_STEP_TURNS,
+        ("A", "K dark 7.0 cb (%d nm)" % round(K * 7.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 3, MARK_STEP_TURNS,
          dict(palette=art.mono_patterns_for(K, wavelength, 7.0, cb_nm))),
-        ("A", "K dark 6.0 cb (268 nm)", 0.6, ("pattern", 1), MONO_DIV, {}, 4, MARK_STEP_TURNS,
+        ("A", "K dark 6.0 cb (%d nm)" % round(K * 6.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 4, MARK_STEP_TURNS,
          dict(palette=art.mono_patterns_for(K, wavelength, 6.0, cb_nm))),
         ("A", "L%d, bg=1 (5.1 um)" % round(wavelength), 0.6, ("pattern", 0),
          dict(mode="free", block_jitter=1.0, block_group=1), {}, 5, MARK_STEP_TURNS, dict(palette=pal_main)),

@@ -483,3 +483,167 @@ def test_mono_card_angled_lines_and_checkerboards():
     b_mc = np.unpackbits(np.frombuffer(d_mini_c, dtype=np.uint8), bitorder="big")[: nr_mc * nt_mc]
     assert b_mc.any() and not b_mc.all()
 
+
+def test_mono_card_2_5um_resolution_fidelity(tmp_path):
+    geo = runner.NOMINAL_GEOMETRY
+    dc_um = card.WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+    hp_25 = 0.5 * dc_um
+
+    def unpack_top_down(kind, r_in_mm, r_out_mm):
+        data, mkind, nr, nt, rep = card._mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12)
+        assert mkind == "polar-bit" and rep == 12
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="big")[: nr * nt].reshape(nr, nt).astype(bool)
+        dr_um = (r_out_mm - r_in_mm) * 1000.0
+        r_mid = 0.5 * (r_in_mm + r_out_mm)
+        arc_um = 2.0 * np.pi * r_mid * 1000.0 / rep
+        return bits, bits[::-1], nr, nt, dr_um, r_mid, arc_um
+
+    # 1) mono-bars at real Section C radius: not clamped at nt=8192, high half-block flip rate across inner..outer bars
+    r_in_b, r_out_b = 34.524, 35.724
+    bits_b, _top_b, nr_b, nt_b, dr_b, r_mid_b, arc_b = unpack_top_down("mono-bars", r_in_b, r_out_b)
+    assert arc_b / nt_b <= 0.35
+    m_arc_b = arc_b * 0.08
+    col_span_b = (arc_b - 2.0 * m_arc_b) / 6.0
+    col_gap_b = col_span_b * 0.10
+    x0_25 = m_arc_b + 5.0 * col_span_b + col_gap_b
+    x1_25 = m_arc_b + 6.0 * col_span_b - col_gap_b
+    cx_25 = 0.5 * (x0_25 + x1_25)
+    edges_cb = np.cumsum([0] + [34 if k % 2 == 0 else 35 for k in range(200)])
+    centers_um = 0.5 * (edges_cb[:-1] + edges_cb[1:]) * float(geo["cb_nm"]) * 1e-3
+    phases = np.linspace(0.0, 2.0 * hp_25, 16, endpoint=False)
+    for r_eval in (r_in_b + 0.10, r_mid_b, r_out_b - 0.50):
+        ri = min(int((r_eval - r_in_b) / (r_out_b - r_in_b) * nr_b), nr_b - 1)
+        scale = r_eval / r_mid_b
+        flips = []
+        for ph in phases:
+            x_map = cx_25 + (-250.0 + centers_um + ph) / scale
+            ti = np.floor(x_map / arc_b * nt_b).astype(int) % nt_b
+            vals = bits_b[ri, ti]
+            flips.append(float(np.mean(vals[1:] != vals[:-1])))
+        assert float(np.mean(flips)) >= 0.95, (r_eval, float(np.mean(flips)))
+
+    # 2) mono-angle-bars 2.5 um row in physical disc coordinates
+    r_in_ab, r_out_ab = 36.924, 38.424
+    _bits_ab, top_ab, nr_ab, nt_ab, dr_ab, r_mid_ab, arc_ab = unpack_top_down("mono-angle-bars", r_in_ab, r_out_ab)
+    assert dr_ab / nr_ab <= 0.35 and arc_ab / nt_ab <= 0.68
+    m_left_ab = arc_ab * 0.045
+    m_right_ab = arc_ab * 0.020
+    col_span_ab = (arc_ab - m_left_ab - m_right_ab) / 19.0
+    cy_25 = 0.5 * (0.76 + 0.98) * dr_ab
+    W_25 = 19.0 * hp_25
+
+    def sample_ab_phys(x_off_um, y_um, cx_um):
+        r_row = r_out_ab - y_um * 1e-3
+        x_map = cx_um + x_off_um * (r_mid_ab / r_row)
+        ri = np.clip(np.floor(y_um / dr_ab * nr_ab).astype(int), 0, nr_ab - 1)
+        ci = np.clip(np.floor(x_map / arc_ab * nt_ab).astype(int), 0, nt_ab - 1)
+        return top_ab[ri, ci]
+
+    ts = np.linspace(-0.5 * W_25 - 4.0, 0.5 * W_25 + 4.0, 1201)
+    dt = float(ts[1] - ts[0])
+    for col_i, deg in ((0, 0), (3, 15), (6, 30), (9, 45), (12, 60), (15, 75), (18, 90)):
+        cx_um = m_left_ab + (col_i + 0.5) * col_span_ab
+        th = np.deg2rad(deg)
+        ct, st = float(np.cos(th)), float(np.sin(th))
+        for v0 in (-40.0, 0.0, 40.0):
+            x_off = v0 * ct - ts * st
+            y_pts = cy_25 - (v0 * st + ts * ct)
+            prof = sample_ab_phys(x_off, y_pts, cx_um)
+            d = np.diff(np.concatenate(([False], prof, [False])).astype(int))
+            starts = np.nonzero(d == 1)[0]
+            ends = np.nonzero(d == -1)[0]
+            assert len(starts) == 10, (deg, v0, len(starts))
+            widths = (ends - starts) * dt
+            assert float(widths.min()) >= 1.9 and float(widths.max()) <= 3.2, (deg, v0, widths.min(), widths.max())
+
+    # 3) mono-angle-checker 2.5 um row (k = 3) in physical disc coordinates
+    r_in_ac, r_out_ac = 38.424, 39.824
+    _bits_ac, top_ac, nr_ac, nt_ac, dr_ac, r_mid_ac, arc_ac = unpack_top_down("mono-angle-checker", r_in_ac, r_out_ac)
+    assert dr_ac / nr_ac <= 0.35 and arc_ac / nt_ac <= 0.68
+    m_left_ac = arc_ac * 0.045
+    m_right_ac = arc_ac * 0.025
+    col_span_ac = (arc_ac - m_left_ac - m_right_ac) / 10.0
+    col_gap_ac = col_span_ac * 0.08
+    row_span_ac = (0.96 - 0.18) * dr_ac / 4.0
+    row_gap_ac = row_span_ac * 0.10
+    ry0_25 = 0.18 * dr_ac + 3.0 * row_span_ac + row_gap_ac
+    ry1_25 = 0.18 * dr_ac + 4.0 * row_span_ac - row_gap_ac
+    cy_ac = 0.5 * (ry0_25 + ry1_25)
+
+    def sample_ac_phys(x_off_um, y_um, cx_um):
+        r_row = r_out_ac - y_um * 1e-3
+        x_map = cx_um + x_off_um * (r_mid_ac / r_row)
+        ri = np.clip(np.floor(y_um / dr_ac * nr_ac).astype(int), 0, nr_ac - 1)
+        ci = np.clip(np.floor(x_map / arc_ac * nt_ac).astype(int), 0, nt_ac - 1)
+        return top_ac[ri, ci]
+
+    for col_i, deg in ((0, 0.0), (9, 45.0)):
+        x0_c = m_left_ac + col_i * col_span_ac + col_gap_ac
+        x1_c = m_left_ac + (col_i + 1) * col_span_ac - col_gap_ac
+        cx_c = 0.5 * (x0_c + x1_c)
+        gx = np.linspace(-40.0, 40.0, 121)
+        gy = np.linspace(cy_ac - 40.0, cy_ac + 40.0, 121)
+        xg, yg = np.meshgrid(gx, gy)
+        fill = float(sample_ac_phys(xg.ravel(), yg.ravel(), cx_c).mean())
+        assert 0.45 < fill < 0.55, (deg, fill)
+        th = np.deg2rad(deg)
+        ks = np.arange(-8, 9)
+        u_pts = (ks + 0.5) * hp_25
+        v_off = 0.5 * hp_25
+        x_off = u_pts * np.cos(th) - v_off * np.sin(th)
+        y_pts = cy_ac - u_pts * np.sin(th) - v_off * np.cos(th)
+        vals = sample_ac_phys(x_off, y_pts, cx_c)
+        flips = float(np.mean(vals[1:] != vals[:-1]))
+        assert flips >= 0.90, (deg, vals, flips)
+
+    # 4) mono-star-text Siemens star at R=29.45 um (spoke half-width = 2.57 um = 5.0 deg)
+    r_in_s, r_out_s = 39.824, 41.224
+    _bits_s, top_s, nr_s, nt_s, dr_s, r_mid_s, arc_s = unpack_top_down("mono-star-text", r_in_s, r_out_s)
+    assert dr_s / nr_s <= 0.68 and arc_s / nt_s <= 0.68
+    cx_s, cy_s = arc_s * 0.28, dr_s * 0.50
+    angs = np.linspace(0.0, 2.0 * np.pi, 3600, endpoint=False)
+    py_s = cy_s + 29.45 * np.sin(angs)
+    r_at_py = r_out_s - py_s * 1e-3
+    px_s = cx_s + 29.45 * np.cos(angs) * (r_mid_s / r_at_py)
+    ri_s = np.clip(np.floor(py_s / dr_s * nr_s).astype(int), 0, nr_s - 1)
+    ci_s = np.clip(np.floor(px_s / arc_s * nt_s).astype(int), 0, nt_s - 1)
+    star_ring = top_s[ri_s, ci_s]
+    idx_ch = np.nonzero(star_ring != np.roll(star_ring, 1))[0]
+    runs_deg = np.diff(np.concatenate((idx_ch, [idx_ch[0] + len(star_ring)]))) * 0.1
+    assert len(idx_ch) // 2 == 36
+    assert float(runs_deg.min()) >= 3.0 and float(runs_deg.max()) <= 7.0, (runs_deg.min(), runs_deg.max())
+
+    # 5) Dynamic dark-pattern wavelength labels in mono_bands
+    b_k06 = card.mono_bands(K=0.60)
+    names_06 = [b[1] for b in b_k06]
+    assert "K dark 7.0 cb (313 nm)" in names_06 and "K dark 6.0 cb (268 nm)" in names_06
+    b_k08 = card.mono_bands(K=0.80)
+    names_08 = [b[1] for b in b_k08]
+    assert "K dark 7.0 cb (417 nm)" in names_08 and "K dark 6.0 cb (358 nm)" in names_08
+
+    # 6) End-to-end Rust generation + verification of real mono-bars polar-bit map
+    data_b, mk_b, nr_e, nt_e, rep_e = card._mono_res_target("mono-bars", r_in_b, r_out_b, geo, repeat=12)
+    assert mk_b == "polar-bit"
+    map_path = tmp_path / "mono_bars.bit"
+    map_path.write_bytes(data_b)
+    c_mid = int(round(geometry.Spiral(geo).cluster_of_radius(r_mid_b)))
+    pal = art.mono_patterns_for(art.DEFAULT_K, 555.0, art.DEFAULT_DARK_PERIOD, CHANNEL_BIT_NM)
+    phase = dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=2, block_phi_bins=8, seed=1)
+    out_img = str(tmp_path / "mono_bars_e2e.img")
+    job = dict(
+        geometry=geo, lba0_psn=0x100000 + c_mid * 32, first_cluster=0, clusters=8,
+        palette=pal, phase=phase, fallback=1, lock=art.fast_lock(g_m=3, snapped=True),
+        link="continuous", stripe_tracks=0, color_blocks=1, sub_blocks=2, out=out_img,
+        map=dict(path=str(map_path), kind="polar-bit", nr=nr_e, nt=nt_e, repeat=rep_e,
+                 r_in_mm=r_in_b, r_out_mm=r_out_b),
+    )
+    g = runner.generate(job, fast=True, quiet=True)
+    v = runner.verify(job, variants_every=4, quiet=True)
+    assert g["bridge_failures"] == 0 and g["tail_mismatch"] == 0
+    assert v["chain_breaks"] == 0
+    block_end = [v["variant_diff_bits"][k] for k in range(16) if k % 4 in (0, 1)]
+    assert max(block_end) == 0
+    used = {p["name"]: p for p in v["patterns"] if p["frames"] > 50}
+    assert set(used) == {"L555", "K"}
+
+
