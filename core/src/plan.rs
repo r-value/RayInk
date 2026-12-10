@@ -35,6 +35,8 @@ pub struct LockParams {
     pub bis_phi_bins: u32,
     /// opt-in 2..4-block super-block memoization for BIS-free spans
     pub super_block: bool,
+    /// coarse phase bins for split half-DC-blocks (0 = exact direct solve)
+    pub split_phi_bins: u32,
 }
 
 impl Default for LockParams {
@@ -55,6 +57,7 @@ impl Default for LockParams {
             bis_suffix: false,
             bis_phi_bins: 0,
             super_block: false,
+            split_phi_bins: 0,
         }
     }
 }
@@ -69,6 +72,35 @@ pub struct BlockTarget {
     /// quantised phase advance per channel bit (memoisation) and its reconstruction
     pub dbin: i32,
     pub dq: f64,
+    /// true when the second half of the DC block [HALF_BLOCK_CBS..BLOCK_CBS) has a different pattern
+    pub split: bool,
+    /// phase (cycles) at channel bit HALF_BLOCK_CBS inside the block (used when `split == true`)
+    pub phase_b2: f64,
+    /// phase advance per channel bit for the second half (used when `split == true`)
+    pub dphase2: f64,
+    pub dbin2: i32,
+    pub dq2: f64,
+}
+
+impl BlockTarget {
+    #[inline]
+    pub fn uniform(phase_b: f64, dphase: f64, dbin: i32, dq: f64) -> Self {
+        Self { phase_b, dphase, dbin, dq, split: false, phase_b2: 0.0, dphase2: 0.0, dbin2: 0, dq2: 0.0 }
+    }
+
+    #[inline]
+    pub fn split(
+        phase_b: f64,
+        dphase: f64,
+        dbin: i32,
+        dq: f64,
+        phase_b2: f64,
+        dphase2: f64,
+        dbin2: i32,
+        dq2: f64,
+    ) -> Self {
+        Self { phase_b, dphase, dbin, dq, split: true, phase_b2, dphase2, dbin2, dq2 }
+    }
 }
 
 /// Target of one frame: per-DC-block grating phase and frequency.
@@ -83,7 +115,7 @@ impl FrameJob {
     /// Uniform frame target: one pattern across all 28 DC blocks (with optional per-block phase offsets).
     pub fn uniform(frame_no: usize, bis: [u8; 3], phase0: f64, dphase: f64, boff: [f32; DC_PER_FRAME]) -> FrameJob {
         let (dbin, dq) = phase_bin(dphase);
-        let mut blocks = [BlockTarget { phase_b: 0.0, dphase, dbin, dq }; DC_PER_FRAME];
+        let mut blocks = [BlockTarget::uniform(0.0, dphase, dbin, dq); DC_PER_FRAME];
         for j in 0..DC_PER_FRAME {
             let cb0 = block_range(j).2;
             blocks[j].phase_b = phase0 + dphase * cb0 as f64 + boff[j] as f64;
@@ -256,6 +288,22 @@ struct SuperTrans {
 type SuperMemoMap = HashMap<SuperKey, Arc<[SuperTrans]>, BuildHasherDefault<FastHasher>>;
 type SuperMemoShard = RwLock<SuperMemoMap>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SplitMemoKey {
+    dbin0: i32,
+    dbin1: i32,
+    phi0: u8,
+    phi1: u8,
+    kind: u8,
+    sig: i8,
+    lp_sig: u32,
+    start: u32,
+}
+
+const MAX_SHARED_SPLIT_PER_SHARD: usize = 8192;
+type SplitMemoMap = HashMap<SplitMemoKey, Arc<[Trans]>, BuildHasherDefault<FastHasher>>;
+type SplitMemoShard = RwLock<SplitMemoMap>;
+
 /// Process-wide memo of block transfer functions, shared by all planner threads.
 /// (All planners of one run use the same lock parameters.)
 fn shared_memo() -> &'static Vec<Shard> {
@@ -278,6 +326,11 @@ fn shared_super_memo() -> &'static Vec<SuperMemoShard> {
     U.get_or_init(|| (0..SHARDS).map(|_| RwLock::new(SuperMemoMap::default())).collect())
 }
 
+fn shared_split_memo() -> &'static Vec<SplitMemoShard> {
+    static P: OnceLock<Vec<SplitMemoShard>> = OnceLock::new();
+    P.get_or_init(|| (0..SHARDS).map(|_| RwLock::new(SplitMemoMap::default())).collect())
+}
+
 #[inline]
 fn hash_lp_sig32(lp: &LockParams) -> u32 {
     let mut h = FastHasher::default();
@@ -292,6 +345,7 @@ fn hash_lp_sig32(lp: &LockParams) -> u32 {
     h.write_u32(lp.penalty.to_bits());
     h.write_u32(lp.phi_bins);
     h.write_u32(lp.bis_phi_bins);
+    h.write_u32(lp.split_phi_bins);
     h.write_u32(lp.sigma0 as u32);
     h.write_u8(lp.repair as u8);
     let v = h.finish();
@@ -337,6 +391,7 @@ pub struct Planner {
     bis_suf_memo: BisSufMap,
     bis_memo: BisMemoMap,
     super_memo: SuperMemoMap,
+    split_memo: SplitMemoMap,
     merge: MergeTable,
     sup_merge: MergeTable,
     /// kept boundary nodes of the current plan, one flat arena (a Vec per block made
@@ -405,15 +460,35 @@ impl MergeTable {
 }
 
 #[inline]
-fn fill_cbuf(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp: f64) {
+fn fill_cbuf_slice(dst: &mut [f32], p0: f64, dp: f64) {
     let two_pi = std::f64::consts::TAU;
     let (mut s, mut c) = (two_pi * p0).sin_cos();
     let (sd, cd) = (two_pi * dp).sin_cos();
-    for x in cbuf.iter_mut() {
+    for x in dst.iter_mut() {
         *x = c as f32;
         let nc = c * cd - s * sd;
         s = s * cd + c * sd;
         c = nc;
+    }
+}
+
+#[inline]
+fn fill_cbuf(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp: f64) {
+    fill_cbuf_slice(cbuf, p0, dp);
+}
+
+#[inline]
+fn fill_cbuf_split(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp0: f64, p1: f64, dp1: f64) {
+    fill_cbuf_slice(&mut cbuf[..HALF_BLOCK_CBS], p0, dp0);
+    fill_cbuf_slice(&mut cbuf[HALF_BLOCK_CBS..], p1, dp1);
+}
+
+#[inline]
+fn fill_cbuf_target(cbuf: &mut [f32; BLOCK_CBS], bt: &BlockTarget) {
+    if bt.split {
+        fill_cbuf_split(cbuf, bt.phase_b, bt.dphase, bt.phase_b2, bt.dphase2);
+    } else {
+        fill_cbuf(cbuf, bt.phase_b, bt.dphase);
     }
 }
 
@@ -456,6 +531,7 @@ impl Planner {
             bis_suf_memo: BisSufMap::default(),
             bis_memo: BisMemoMap::default(),
             super_memo: SuperMemoMap::default(),
+            split_memo: SplitMemoMap::default(),
             merge: MergeTable::new(),
             sup_merge: MergeTable::new(),
             arena: Vec::with_capacity(1 << 15),
@@ -968,6 +1044,7 @@ impl Planner {
             // ---- B3: 2..4-block Super-Block Memoization ----
             let mut used_super = false;
             if lp.super_block
+                && !bt.split
                 && b - bfirst >= direct_first
                 && !(free_first_sign && b - bfirst <= 1)
                 && j != 7
@@ -983,7 +1060,7 @@ impl Planner {
                     }
                     let bk = &job.blocks[jk];
                     let exp_pb = bt.phase_b + bt.dphase * (len * BLOCK_CBS) as f64;
-                    if bk.dbin != bt.dbin || (bk.phase_b - exp_pb).abs() >= 1e-4 {
+                    if bk.split || bk.dbin != bt.dbin || (bk.phase_b - exp_pb).abs() >= 1e-4 {
                         break;
                     }
                     len += 1;
@@ -1141,13 +1218,21 @@ impl Planner {
                 let sync = if j == 0 { Some(sync_bits(job.frame_no, false)) } else { None };
                 let phase_b = bt.phase_b;
                 let memoizable = b - bfirst >= direct_first
+                    && !bt.split
                     && !bis_nonzero
                     && ereq.is_none()
                     && !(free_first_sign && b - bfirst == 1);
                 let bis_memoizable = !memoizable
+                    && !bt.split
                     && lp.bis_phi_bins > 0
                     && bis_nonzero
                     && (j == 7 || j == 14 || j == 21)
+                    && ereq.is_none()
+                    && b - bfirst >= direct_first
+                    && !(free_first_sign && b - bfirst == 1);
+                let split_memoizable = bt.split
+                    && lp.split_phi_bins > 0
+                    && !bis_nonzero
                     && ereq.is_none()
                     && b - bfirst >= direct_first
                     && !(free_first_sign && b - bfirst == 1);
@@ -1334,10 +1419,92 @@ impl Planner {
                             idx += 1;
                         }
                     }
+                } else if split_memoizable {
+                    let nphi_s = lp.split_phi_bins.min(255);
+                    let nphi_f = nphi_s as f64;
+                    let phi0 = ((phase_b.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8;
+                    let phi1 = ((bt.phase_b2.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8;
+                    let kind: u8 = if j == 0 {
+                        1 + SYNC_ORDER[job.frame_no % FRAMES_PER_AU]
+                    } else if bis_here {
+                        8 + (j / 7) as u8
+                    } else if j == DC_PER_FRAME - 1 {
+                        12
+                    } else {
+                        0
+                    };
+                    let mut have_c = false;
+                    let sh_idx =
+                        shard_of_block(bt.dbin ^ bt.dbin2, ((phi0 as u16) << 8) | (phi1 as u16), kind, sig as i8);
+                    for (idx, n) in cur.iter().enumerate() {
+                        let skey = SplitMemoKey {
+                            dbin0: bt.dbin,
+                            dbin1: bt.dbin2,
+                            phi0,
+                            phi1,
+                            kind,
+                            sig: sig as i8,
+                            lp_sig,
+                            start: n.st.pack(),
+                        };
+                        if let Some(t) = self.split_memo.get(&skey) {
+                            count(&prof::N_MEMO_HIT);
+                            self.memo_hits += 1;
+                            offer_memo!(n.score, idx as u32, t);
+                            continue;
+                        }
+                        if self.shared {
+                            let sh = &shared_split_memo()[sh_idx];
+                            let g = sh.read().unwrap();
+                            if let Some(t) = g.get(&skey) {
+                                let t = Arc::clone(t);
+                                drop(g);
+                                count(&prof::N_MEMO_HIT);
+                                self.memo_hits += 1;
+                                if self.split_memo.len() < 131_072 {
+                                    self.split_memo.insert(skey, Arc::clone(&t));
+                                }
+                                offer_memo!(n.score, idx as u32, &t);
+                                continue;
+                            }
+                            drop(g);
+                            count(&prof::N_MEMO_MISS);
+                            if !have_c {
+                                fill_cbuf_split(&mut cbuf, phi0 as f64 / nphi_f, bt.dq, phi1 as f64 / nphi_f, bt.dq2);
+                                have_c = true;
+                            }
+                            let t: Arc<[Trans]> =
+                                Arc::from(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                            {
+                                let mut w = sh.write().unwrap();
+                                if w.len() < MAX_SHARED_SPLIT_PER_SHARD {
+                                    w.insert(skey, Arc::clone(&t));
+                                }
+                            }
+                            if self.split_memo.len() < 131_072 {
+                                self.split_memo.insert(skey, Arc::clone(&t));
+                            }
+                            self.memo_miss += 1;
+                            offer_memo!(n.score, idx as u32, &t);
+                        } else {
+                            count(&prof::N_MEMO_MISS);
+                            if !have_c {
+                                fill_cbuf_split(&mut cbuf, phi0 as f64 / nphi_f, bt.dq, phi1 as f64 / nphi_f, bt.dq2);
+                                have_c = true;
+                            }
+                            let t: Arc<[Trans]> =
+                                Arc::from(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                            if self.split_memo.len() < 131_072 {
+                                self.split_memo.insert(skey, Arc::clone(&t));
+                            }
+                            self.memo_miss += 1;
+                            offer_memo!(n.score, idx as u32, &t);
+                        }
+                    }
                 } else {
                     count(&prof::N_DIRECT);
                     self.direct += 1;
-                    fill_cbuf(&mut cbuf, phase_b, bt.dphase);
+                    fill_cbuf_target(&mut cbuf, bt);
                     if free_first_sign && b - bfirst <= 1 {
                         // fallback after uncontrolled data: block 0 may end with either sign of
                         // the mirror point; block 1 is then solved per start state with the exact
@@ -1413,6 +1580,7 @@ impl Planner {
                         let mut used_bis_suf = false;
 
                         if lp.bis_suffix
+                            && !bt.split
                             && bis_nonzero
                             && (j == 7 || j == 14 || j == 21)
                             && !last

@@ -18,6 +18,7 @@ fn apply_fast_preset(job: &mut gen::Job) {
     job.lock.bis_suffix = true;
     job.lock.super_block = true;
     job.lock.bis_phi_bins = if job.phase.block_phi_bins > 0 { job.lock.phi_bins } else { 16 };
+    job.lock.split_phi_bins = 16;
     if job.finish_mode == gen::FinishMode::Auto {
         job.finish_mode = gen::FinishMode::Parallel;
     }

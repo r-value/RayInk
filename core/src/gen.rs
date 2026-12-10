@@ -86,6 +86,9 @@ pub struct LockSpec {
     /// opt-in 2..4-block super-block memoization for BIS-free spans
     #[serde(default)]
     pub super_block: bool,
+    /// coarse phase bins for split half-DC-blocks (0 = exact direct solve)
+    #[serde(default)]
+    pub split_phi_bins: u32,
 }
 
 impl Default for LockSpec {
@@ -112,6 +115,7 @@ impl LockSpec {
             bis_suffix: self.bis_suffix,
             bis_phi_bins: self.bis_phi_bins,
             super_block: self.super_block,
+            split_phi_bins: self.split_phi_bins,
         }
     }
     /// Boundary state every cluster reaches after the bridge blocks of its first frame:
@@ -226,6 +230,10 @@ pub struct Job {
     /// Setting 4 gives ~20.6 um tangential resolution, aligned with the default `block_group = 4`.
     #[serde(default)]
     pub color_blocks: usize,
+    /// Sub-divisions per DC block along the track: 0 or 1 = whole DC block (5.14 um),
+    /// 2 = half DC block (34/35 cbs, ~2.57 um).
+    #[serde(default)]
+    pub sub_blocks: usize,
     pub out: String,
     /// sidecar with the channel state at the start of every cluster (default: `<out>.states`);
     /// several jobs that write into one image keep one sidecar each
@@ -316,6 +324,15 @@ impl Job {
             DC_PER_FRAME
         } else {
             self.color_blocks
+        }
+    }
+    /// Sub-divisions per DC block along the track (`1` or `2`).
+    #[inline]
+    pub fn sub_divisions(&self) -> usize {
+        match self.sub_blocks {
+            0 | 1 => 1,
+            2 => 2,
+            other => panic!("unsupported sub_blocks {} (expected 1 or 2)", other),
         }
     }
     #[inline]
@@ -420,6 +437,110 @@ impl Job {
         }
         (pats, phb, dphs)
     }
+    /// Per-half-DC-block targets (`56` half-blocks per frame, 34 + 35 cbs = ~2.57 um) of frame `f`.
+    pub fn frame_half_targets(
+        &self,
+        map: Option<&MixMap>,
+        idx: u64,
+        f: usize,
+    ) -> ([usize; DC_PER_FRAME * 2], [f64; DC_PER_FRAME * 2], [f64; DC_PER_FRAME * 2]) {
+        let g = &self.geometry;
+        let x0 = g.frame_x(self.zone_cluster(idx), f);
+        let turns_f0 = g.turns(x0);
+        let r_f0 = g.radius_mm(x0);
+        let dturns = (g.cb_nm * 1e-6) / (std::f64::consts::TAU * r_f0);
+        let mut pats = [0usize; DC_PER_FRAME * 2];
+        let mut phs = [0.0; DC_PER_FRAME * 2];
+        let mut dphs = [0.0; DC_PER_FRAME * 2];
+        let mut cached: [Option<(f64, [f64; DC_PER_FRAME])>; 8] = [None; 8];
+        let half0_off = (HALF_BLOCK_CBS as f64) * 0.5;
+        let half1_off = HALF_BLOCK_CBS as f64 + ((BLOCK_CBS - HALF_BLOCK_CBS) as f64) * 0.5;
+        let mut resolve = |pat: usize| -> (f64, [f64; DC_PER_FRAME]) {
+            if pat < cached.len() {
+                if let Some(hit) = cached[pat] {
+                    return hit;
+                }
+                let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                cached[pat] = Some((dp, cphb));
+                (dp, cphb)
+            } else {
+                let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                (dp, cphb)
+            }
+        };
+        for j in 0..DC_PER_FRAME {
+            let base = (j * BLOCK_CBS) as f64;
+            let pat0 = self.choose_at_rt(map, r_f0, turns_f0 + (base + half0_off) * dturns);
+            let pat1 = self.choose_at_rt(map, r_f0, turns_f0 + (base + half1_off) * dturns);
+            let (dp0, cphb0) = resolve(pat0);
+            let (dp1, cphb1) = if pat1 == pat0 { (dp0, cphb0) } else { resolve(pat1) };
+            pats[2 * j] = pat0;
+            dphs[2 * j] = dp0;
+            phs[2 * j] = cphb0[j];
+            pats[2 * j + 1] = pat1;
+            dphs[2 * j + 1] = dp1;
+            phs[2 * j + 1] = cphb1[j] + dp1 * HALF_BLOCK_CBS as f64;
+        }
+        (pats, phs, dphs)
+    }
+
+    fn build_frame_job(&self, map: Option<&MixMap>, idx: u64, f: usize, bis: [u8; 3]) -> FrameJob {
+        let step = self.color_step();
+        let snap = self.phase.block_phi_bins > 0;
+        if self.sub_divisions() == 2 {
+            let (pats, phs, dphs) = self.frame_half_targets(map, idx, f);
+            let mut blocks = [BlockTarget::uniform(0.0, 0.0, 0, 0.0); DC_PER_FRAME];
+            let mut last_dp = f64::NAN;
+            let mut last_bin = (0i32, 0.0f64);
+            let mut bin_of = |dp: f64| -> (i32, f64) {
+                if dp != last_dp {
+                    last_bin = crate::plan::phase_bin(dp);
+                    last_dp = dp;
+                }
+                last_bin
+            };
+            for j in 0..DC_PER_FRAME {
+                let p0 = pats[2 * j];
+                let p1 = pats[2 * j + 1];
+                let (dbin0, dq0) = bin_of(dphs[2 * j]);
+                if p0 == p1 {
+                    blocks[j] = BlockTarget::uniform(phs[2 * j], dphs[2 * j], dbin0, dq0);
+                } else {
+                    let (dbin1, dq1) = bin_of(dphs[2 * j + 1]);
+                    blocks[j] = BlockTarget::split(
+                        phs[2 * j],
+                        dphs[2 * j],
+                        dbin0,
+                        dq0,
+                        phs[2 * j + 1],
+                        dphs[2 * j + 1],
+                        dbin1,
+                        dq1,
+                    );
+                }
+            }
+            return FrameJob { frame_no: f, bis, blocks };
+        }
+        if step >= DC_PER_FRAME && !snap {
+            let (_pat, p0, dp, boff) = self.frame_target(map, idx, f);
+            return FrameJob::uniform(f, bis, p0, dp, boff);
+        }
+        let (_pats, phb, dphs) = self.frame_block_targets(map, idx, f);
+        let mut blocks = [BlockTarget::uniform(0.0, 0.0, 0, 0.0); DC_PER_FRAME];
+        let mut last_dp = f64::NAN;
+        let mut last_bin = (0i32, 0.0f64);
+        for j in 0..DC_PER_FRAME {
+            let dp = dphs[j];
+            if dp != last_dp {
+                last_bin = crate::plan::phase_bin(dp);
+                last_dp = dp;
+            }
+            blocks[j] = BlockTarget::uniform(phb[j], dp, last_bin.0, last_bin.1);
+        }
+        FrameJob { frame_no: f, bis, blocks }
+    }
 }
 
 /// result of the parallel design phase for one cluster
@@ -453,27 +574,8 @@ pub fn design_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> ClusterDesig
     let mut jobs = Vec::with_capacity(ecc::DESIGN_FRAMES);
     {
         let _tt = prof::timer(&prof::T_TARGET);
-        let step = job.color_step();
-        let snap = job.phase.block_phi_bins > 0;
         for f in 0..ecc::DESIGN_FRAMES {
-            if step >= DC_PER_FRAME && !snap {
-                let (_pat, p0, dp, boff) = job.frame_target(map, idx, f);
-                jobs.push(FrameJob::uniform(f, bis[f], p0, dp, boff));
-            } else {
-                let (_pats, phb, dphs) = job.frame_block_targets(map, idx, f);
-                let mut blocks = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
-                let mut last_dp = f64::NAN;
-                let mut last_bin = (0i32, 0.0f64);
-                for j in 0..DC_PER_FRAME {
-                    let dp = dphs[j];
-                    if dp != last_dp {
-                        last_bin = crate::plan::phase_bin(dp);
-                        last_dp = dp;
-                    }
-                    blocks[j] = BlockTarget { phase_b: phb[j], dphase: dp, dbin: last_bin.0, dq: last_bin.1 };
-                }
-                jobs.push(FrameJob { frame_no: f, bis: bis[f], blocks });
-            }
+            jobs.push(job.build_frame_job(map, idx, f, bis[f]));
         }
     }
     let out = TL_PLANNER.with(|pl| {
@@ -537,27 +639,8 @@ pub fn prepare_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> PreparedClu
         let bis = ecc::bis_cluster(psn, job.bis_flags);
         let mut jobs = Vec::with_capacity(ecc::DESIGN_FRAMES);
         let _tt = prof::timer(&prof::T_TARGET);
-        let step = job.color_step();
-        let snap = job.phase.block_phi_bins > 0;
         for f in 0..ecc::DESIGN_FRAMES {
-            if step >= DC_PER_FRAME && !snap {
-                let (_pat, p0, dp, boff) = job.frame_target(map, idx, f);
-                jobs.push(FrameJob::uniform(f, bis[f], p0, dp, boff));
-            } else {
-                let (_pats, phb, dphs) = job.frame_block_targets(map, idx, f);
-                let mut blocks = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
-                let mut last_dp = f64::NAN;
-                let mut last_bin = (0i32, 0.0f64);
-                for j in 0..DC_PER_FRAME {
-                    let dp = dphs[j];
-                    if dp != last_dp {
-                        last_bin = crate::plan::phase_bin(dp);
-                        last_dp = dp;
-                    }
-                    blocks[j] = BlockTarget { phase_b: phb[j], dphase: dp, dbin: last_bin.0, dq: last_bin.1 };
-                }
-                jobs.push(FrameJob { frame_no: f, bis: bis[f], blocks });
-            }
+            jobs.push(job.build_frame_job(map, idx, f, bis[f]));
         }
         (bis, jobs)
     };
@@ -632,9 +715,12 @@ fn shared_bridge_cache() -> &'static RwLock<SharedBridgeCache> {
 #[inline]
 pub fn bridge_cache_key(job0: &FrameJob) -> Option<(i32, u8, f64)> {
     let b0 = job0.blocks[0];
+    if b0.split {
+        return None;
+    }
     for j in 1..BRIDGE_BLOCKS {
         let bj = job0.blocks[j];
-        if bj.dbin != b0.dbin {
+        if bj.split || bj.dbin != b0.dbin {
             return None;
         }
         let exp = b0.phase_b + b0.dphase * (j * BLOCK_CBS) as f64;

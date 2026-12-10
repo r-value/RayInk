@@ -78,8 +78,9 @@ pub fn verify_cluster(
         count(&prof::N_VENC);
         encode_cluster(job, idx, user, &mut st, &strat, link, &mut cbs);
     }
+    let subs = job.sub_divisions();
     let step = job.color_step();
-    let groups_per_frame = (DC_PER_FRAME + step - 1) / step;
+    let groups_per_frame = if subs == 2 { DC_PER_FRAME * 2 } else { (DC_PER_FRAME + step - 1) / step };
     let mut frames = Vec::with_capacity(FRAMES * groups_per_frame);
     let _tm = prof::timer(&prof::T_VMEAS);
     let mut level = start.level as i32;
@@ -89,10 +90,56 @@ pub fn verify_cluster(
     let mut run = 0usize;
     let two_pi = std::f64::consts::TAU;
     for f in 0..FRAMES {
-        let (pats, phb, dphs) = job.frame_block_targets(map, idx, f);
         let g = &job.geometry;
         let x0 = g.frame_x(job.zone_cluster(idx), f);
         let designed = f < ecc::DESIGN_FRAMES;
+        if subs == 2 {
+            let (pats, phs, dphs) = job.frame_half_targets(map, idx, f);
+            for j in 0..DC_PER_FRAME {
+                for h in 0..2usize {
+                    let hi = 2 * j + h;
+                    let pat = pats[hi];
+                    let dp = dphs[hi];
+                    let n0 = j * BLOCK_CBS + if h == 0 { 0 } else { HALF_BLOCK_CBS };
+                    let n1 = j * BLOCK_CBS + if h == 0 { HALF_BLOCK_CBS } else { BLOCK_CBS };
+                    let (mut re, mut im, mut bound) = (0f64, 0f64, 0f64);
+                    let (sd, cd) = (two_pi * dp).sin_cos();
+                    let (mut s, mut c) = (two_pi * phs[hi]).sin_cos();
+                    for n in n0..n1 {
+                        let b = cbs[f * FRAME_CBS + n];
+                        if b != 0 {
+                            level = -level;
+                            hist[run.min(11)] += 1;
+                            run = 0;
+                        }
+                        run += 1;
+                        rds += level;
+                        rmin = rmin.min(rds);
+                        rmax = rmax.max(rds);
+                        let y = level as f64;
+                        re += y * c;
+                        im -= y * s;
+                        bound += c.abs();
+                        let nc = c * cd - s * sd;
+                        s = s * cd + c * sd;
+                        c = nc;
+                    }
+                    let xc = x0 + (n0 + n1) as f64 * 0.5;
+                    frames.push(FrameRec {
+                        pat: pat as u8,
+                        designed,
+                        cbs: (n1 - n0) as u16,
+                        re: re as f32,
+                        im: im as f32,
+                        bound: bound as f32,
+                        r_mm: g.radius_mm(xc) as f32,
+                        az: (g.turns(xc) + g.theta0_turns).fract() as f32,
+                    });
+                }
+            }
+            continue;
+        }
+        let (pats, phb, dphs) = job.frame_block_targets(map, idx, f);
         let mut j0 = 0usize;
         while j0 < DC_PER_FRAME {
             let j1 = (j0 + step).min(DC_PER_FRAME);

@@ -357,12 +357,12 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
         return art.pack_bits(bits), "polar-bit", nr, 1, 1
 
     nr = int(np.clip(round(dr_um / 2.0), 32, 1024))
-    nt = int(np.clip(np.ceil(sector_arc_um / 2.5), 160, 4096))
+    nt = int(np.clip(np.ceil(sector_arc_um / 1.25), 240, 8192))
     r_um = (np.arange(nr) + 0.5) / nr * dr_um
     a_um = (np.arange(nt) + 0.5) / nt * sector_arc_um
     dc_um = WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
-    pitches = (80.0, 40.0, 20.0, 2.0 * dc_um, dc_um)
-    labels = ("80", "40", "20", "10", "5")
+    pitches = (80.0, 40.0, 20.0, 2.0 * dc_um, dc_um, 0.5 * dc_um)
+    labels = ("80", "40", "20", "10", "5", "2.5")
     bits = np.zeros((nr, nt), dtype=bool)
 
     if kind in ("mono-bars", "mono-checker"):
@@ -398,7 +398,8 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
                     rr = np.floor((r_um[r_idx] - 0.08 * dr_um) / hp).astype(np.int64)[:, None]
                     cc = np.floor((a_um[c_idx] - x0) / hp).astype(np.int64)[None, :]
                     bits[r_idx[:, None], c_idx[None, :]] = ((rr + cc) % 2) == 0
-        return art.pack_bits(bits), "polar-bit", nr, nt, repeat
+        # `bits` is drawn top-down (row 0 = top/outer), whereas polar map row 0 is `r_in` (bottom at 12 o'clock).
+        return art.pack_bits(bits[::-1] if kind == "mono-bars" else bits), "polar-bit", nr, nt, repeat
 
     if kind == "mono-star-text":
         # Left half: 36-spoke circular Siemens star in physical um coordinates
@@ -418,20 +419,21 @@ def _mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12):
         row_px_um = dr_um / nr
         col_px_um = sector_arc_um / nt
         # Top half (positive bright text on dark)
-        sr_big = max(1, int(round(0.18 * dr_um / (7 * row_px_um))))
+        sr_big = max(1, int(round(0.16 * dr_um / (7 * row_px_um))))
         sc_big = max(1, int(round(sr_big * row_px_um / col_px_um)))
+        sc_big = min(sc_big, max(1, int((rx1 - rx0 - 2) * 0.92 / (len("RAYINK 2.5UM") * 6))))
         sr_sm = max(1, sr_big // 2)
-        sc_sm = max(1, sc_big // 2)
-        _render_text(bits, "RAYINK 5UM", int(nr * 0.08), rx0, sr_big, sc_big, val=True)
-        _render_text(bits, "10UM 5UM", int(nr * 0.28), rx0, sr_sm, sc_sm, val=True)
+        sc_sm = min(max(1, sc_big // 2), max(1, int((rx1 - rx0 - 2) * 0.92 / (len("5UM 2.5UM") * 6))))
+        _render_text(bits, "RAYINK 2.5UM", int(nr * 0.06), rx0, sr_big, sc_big, val=True)
+        _render_text(bits, "5UM 2.5UM", int(nr * 0.30), rx0, sr_sm, sc_sm, val=True)
         # Bottom half (negative dark text on bright rectangle)
         y_neg0 = int(round(nr * 0.52))
-        y_neg1 = int(round(nr * 0.94))
+        y_neg1 = int(round(nr * 0.96))
         if y_neg1 > y_neg0 and rx1 > rx0:
             bits[y_neg0:y_neg1, rx0:rx1] = True
-            _render_text(bits, "RAYINK 5UM", int(nr * 0.56), rx0 + sc_big, sr_big, sc_big, val=False)
-            _render_text(bits, "10UM 5UM", int(nr * 0.76), rx0 + sc_big, sr_sm, sc_sm, val=False)
-        return art.pack_bits(bits), "polar-bit", nr, nt, repeat
+            _render_text(bits, "RAYINK 2.5UM", int(nr * 0.56), rx0 + sc_big, sr_big, sc_big, val=False)
+            _render_text(bits, "5UM 2.5UM", int(nr * 0.80), rx0 + sc_big, sr_sm, sc_sm, val=False)
+        return art.pack_bits(bits[::-1]), "polar-bit", nr, nt, repeat
 
     raise ValueError("unknown mono target kind: %s" % kind)
 
@@ -456,8 +458,9 @@ def mono_bands(
     """
     pal_main = art.mono_patterns_for(K, wavelength, dark_period, cb_nm)
     idx_opts = dict(palette=pal_main)
-    c_opts = dict(palette=pal_main, color_blocks=1, repeat=12)
     b_opts_u8 = dict(palette=pal_main, color_blocks=1, repeat=12)
+    b_opts_fs = dict(palette=pal_main, color_blocks=1, repeat=12)
+    c_opts = dict(palette=pal_main, color_blocks=1, sub_blocks=2, repeat=12)
 
     pre_c = [
         ("I", "index 1", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
@@ -479,14 +482,14 @@ def mono_bands(
          dict(mode="free"), {}, 7, MARK_STEP_TURNS, dict(palette=pal_main)),
         ("B", "16-step grey wedge (0..100%)", 0.8, ("mono-wedge",), MONO_DIV, {}, None, MARK_STEP_TURNS, b_opts_u8),
         ("B", "grey ramp: R2 dither (u8)", 0.6, ("mono-ramp-r2",), MONO_DIV, {}, None, MARK_STEP_TURNS, b_opts_u8),
-        ("B", "grey ramp: Floyd-Steinberg (1-bit)", 0.6, ("mono-ramp-fs",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("B", "grey ramp: Floyd-Steinberg (1-bit)", 0.6, ("mono-ramp-fs",), MONO_DIV, {}, None, MARK_STEP_TURNS, b_opts_fs),
         ("I", "index 2", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
     ]
     sec_c = [
-        ("C", "scale + tangential bars (80..5.14 um)", 1.2, ("mono-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "scale + tangential bars (80..2.57 um)", 1.2, ("mono-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "radial fine rings (40..0.64 um)", 1.2, ("mono-rings",), MONO_DIV, {}, None, MARK_STEP_TURNS,
          dict(palette=pal_main, color_blocks=1, repeat=1)),
-        ("C", "2D checkerboards (80..5.14 um)", 1.0, ("mono-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "2D checkerboards (80..2.57 um)", 1.0, ("mono-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "Siemens star + pos/neg microtext", 1.4, ("mono-star-text",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
     ]
     post_c = [
@@ -624,10 +627,13 @@ def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DE
                    states=os.path.join(side, tag + ".states"), map=map_spec,
                    stripe_tracks=300 if phase.get("mode", "aligned") == "aligned" else 0, threads=threads,
                    link=b["drive"].get("link", "continuous"))
+        if opts.get("sub_blocks", 1) > 1:
+            job["sub_blocks"] = int(opts["sub_blocks"])
         if opts.get("color_blocks"):
             job["color_blocks"] = int(opts["color_blocks"])
             if map_spec["nt"] > 1:
-                cell_len_um = job["color_blocks"] * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+                sub_div = max(1, int(job.get("sub_blocks", 1)))
+                cell_len_um = job["color_blocks"] * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3 / sub_div
                 job["dither_cells"] = max(int(np.ceil(2.0 * np.pi * b["r_out_mm"] * 1000.0 / cell_len_um)), 4096)
         if opts.get("dither_cells"):
             job["dither_cells"] = int(opts["dither_cells"])

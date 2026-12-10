@@ -235,6 +235,7 @@ fn main() {
     }
     let text = std::fs::read_to_string(&args[1]).unwrap();
     let job: Job = serde_json::from_str(&text).unwrap();
+    assert!(job.sub_divisions() == 1, "vgpu does not support sub_blocks > 1 (2.57 um mode); use CPU verify instead");
     if job.threads > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(job.threads).build_global().unwrap();
     }

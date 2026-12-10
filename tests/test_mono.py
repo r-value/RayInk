@@ -2,6 +2,7 @@
 import json
 import os
 import numpy as np
+import pytest
 from PIL import Image
 
 from rayink import art, card, geometry, optics, preview, runner
@@ -215,3 +216,144 @@ def test_mono_card_plan_and_miniature_build(tmp_path):
     for b in c_bands:
         assert b["job"]["map"]["kind"] == "polar-bit"
         assert {p["name"] for p in b["verify"]["patterns"]} == {"L555", "K"}
+        if b["content"][0] == "mono-rings":
+            assert b["job"].get("sub_blocks", 1) == 1
+        else:
+            assert b["job"].get("sub_blocks") == 2
+
+
+def test_subblock_2_57um_end_to_end(tmp_path):
+    geo = runner.NOMINAL_GEOMETRY
+    r0 = art.radius_of_cluster(geo, 0)
+    r1 = r0 + 0.05
+
+    # 1) Worst-case ~100% alternating half-DC-block (2.57 um) polar-bit bars under exact & --fast, K=0.60 & K=0.80
+    nt_half = int(round(2.0 * np.pi * r0 * 1000.0 / 12.0 / 2.57025))
+    bits = np.tile(np.array([[True, False]], dtype=bool), (1, nt_half // 2 + 1))[:, :nt_half]
+    map_path = tmp_path / "half_alt.bit"
+    map_path.write_bytes(art.pack_bits(bits))
+
+    for K, dark_p, fast_mode in ((0.60, 7.0, False), (0.60, 7.0, True), (0.80, 6.0, True)):
+        pal = art.mono_patterns_for(K, 555.0, dark_p, CHANNEL_BIT_NM)
+        phase = dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=2, seed=5)
+        if fast_mode:
+            phase["block_phi_bins"] = 8
+        lock = art.fast_lock(g_m=3, snapped=True) if fast_mode else art.default_lock()
+        out_img = str(tmp_path / f"half_{K}_{dark_p}_{int(fast_mode)}.img")
+        job = dict(
+            geometry=geo, lba0_psn=0x100000, first_cluster=0, clusters=16, palette=pal,
+            phase=phase, fallback=1, lock=lock, link="continuous", stripe_tracks=0,
+            color_blocks=1, sub_blocks=2, out=out_img,
+            map=dict(path=str(map_path), kind="polar-bit", nr=1, nt=nt_half, repeat=12, r_in_mm=r0, r_out_mm=r1),
+        )
+        g = runner.generate(job, quiet=True)
+        v = runner.verify(job, variants_every=4, quiet=True)
+        assert g["bridge_failures"] == 0 and g["tail_mismatch"] == 0, (K, dark_p, fast_mode, g)
+        assert v["chain_breaks"] == 0, (K, dark_p, fast_mode, v)
+        block_end = [v["variant_diff_bits"][k] for k in range(16) if k % 4 in (0, 1)]
+        assert max(block_end) == 0, (K, dark_p, fast_mode, v["variant_diff_bits"])
+        used = {p["name"]: p for p in v["patterns"] if p["frames"] > 100}
+        assert set(used) == {"L555", "K"}
+        for p in used.values():
+            assert p["amp_coherent"] > 0.42, (K, dark_p, fast_mode, p)
+
+    # 2) CLI --binary --sub-blocks 2 --fast end-to-end + --gpu rejection
+    src = tmp_path / "src_257.png"
+    cb_arr = (((np.arange(128)[:, None] + np.arange(128)[None, :]) % 2) * 255).astype(np.uint8)
+    Image.fromarray(cb_arr, mode="L").save(src)
+
+    rep_p = tmp_path / "prev_257.json"
+    main(["preview", "--image", str(src), "--out", str(tmp_path / "prev_257.png"),
+          "--binary", "--sub-blocks", "2", "--fast-palette", "--size", "160", "--report", str(rep_p)])
+    rep = json.loads(rep_p.read_text(encoding="utf-8"))
+    assert rep["layout"]["sub_blocks"] == 2 and rep["layout"]["color_blocks"] == 1
+
+    out_cli = tmp_path / "cli_257.img"
+    main(["generate", "--image", str(src), "--out", str(out_cli),
+          "--binary", "--sub-blocks", "2", "--clusters", "8", "--fast"])
+    job_cli = json.loads((tmp_path / "cli_257.img.job.json").read_text(encoding="utf-8"))
+    assert job_cli["sub_blocks"] == 2 and job_cli["color_blocks"] == 1
+    main(["verify", "--job", str(tmp_path / "cli_257.img.job.json"), "--clusters", "8", "--variants-every", "4"])
+    ver = json.loads((tmp_path / "cli_257.img.verify.json").read_text(encoding="utf-8"))
+    assert ver["chain_breaks"] == 0
+
+    with pytest.raises(SystemExit):
+        main(["generate", "--image", str(src), "--out", str(tmp_path / "bad.img"),
+              "--binary", "--sub-blocks", "2", "--gpu"])
+
+
+def test_mono_card_text_orientation_upright():
+    geo = runner.NOMINAL_GEOMETRY
+
+    def unpack_polar(kind, r_in_mm, r_out_mm):
+        data, mkind, nr, nt, rep = card._mono_res_target(kind, r_in_mm, r_out_mm, geo, repeat=12)
+        assert mkind == "polar-bit" and rep == 12
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="big")[: nr * nt].reshape(nr, nt).astype(bool)
+        return bits, nr, nt, rep
+
+    def sample_sector_upright(bits, r_in_mm, r_out_mm, rep, w_px=600, h_px=240):
+        """Sample one complete sector (`az_w in 0..1`) rotated upright to 12 o'clock (top=outer, bottom=inner, left->right=cw)."""
+        nr, nt = bits.shape
+        r_mid = 0.5 * (r_in_mm + r_out_mm)
+        half_w_mm = 2.0 * np.pi * r_mid / rep * 0.49
+        xs = np.linspace(-half_w_mm, half_w_mm, w_px)
+        # Screen row 0 = top = largest radius (r_out), row h_px-1 = bottom = smallest radius (r_in)
+        ys_disc = -np.linspace(r_out_mm - 1e-4, r_in_mm + 1e-4, h_px)
+        xg, yg = np.meshgrid(xs, ys_disc)
+        r = np.hypot(xg, yg)
+        # Put sector midpoint (az_w = 0.5) at straight up (12 o'clock)
+        az = (np.arctan2(yg, xg) / (2.0 * np.pi) + 0.25 + 0.5 / rep) % 1.0
+        az_w = (az * rep) % 1.0
+        ri = np.clip(((r - r_in_mm) / (r_out_mm - r_in_mm) * nr).astype(int), 0, nr - 1)
+        ti = (az_w * nt).astype(int) % nt
+        return bits[ri, ti]
+
+    # 1) mono-bars: labels must sit at outer radius (top of upright view) above the bars
+    bits_bars, nr_b, nt_b, rep_b = unpack_polar("mono-bars", 34.5, 35.7)
+    scr_bars = sample_sector_upright(bits_bars, 34.5, 35.7, rep_b)
+    # Top 28% has labels ("80".."2.5"); middle/bottom has stripes across full column width
+    lbl_rows = scr_bars[: int(0.28 * scr_bars.shape[0])]
+    bar_rows = scr_bars[int(0.42 * scr_bars.shape[0]): int(0.90 * scr_bars.shape[0])]
+    assert lbl_rows.mean() > 0.02 and bar_rows.mean() > lbl_rows.mean() * 1.5
+    # Bottom band of polar array (ri < 0.6*nr) holds bars; outer band (ri > 0.72*nr) holds labels
+    assert bits_bars[: int(0.55 * nr_b)].mean() > bits_bars[int(0.72 * nr_b):].mean() * 1.5
+
+    # 2) mono-star-text: positive text in top half (outer), negative text in bottom half (inner), upright 'A'/'Y'
+    bits_st, nr_s, nt_s, rep_s = unpack_polar("mono-star-text", 37.9, 39.3)
+    scr_st = sample_sector_upright(bits_st, 37.9, 39.3, rep_s, w_px=800, h_px=280)
+    right = scr_st[:, scr_st.shape[1] // 2:]
+    top_half = right[: right.shape[0] // 2]
+    bot_half = right[right.shape[0] // 2:]
+    # Top half is dark background with bright text; bottom half is bright box with dark text
+    assert 0.01 < top_half.mean() < 0.30
+    assert bot_half.mean() > top_half.mean() * 5.0 and bot_half.mean() > 0.30
+
+    # Check direct glyph orientation of "RAYINK 2.5UM" inside the top half:
+    # 'Y' is the 3rd char; its top rows have 2 separated strokes (cols 0 & 4) and bottom rows have 1 center stem (col 2).
+    # Verify in polar coordinates directly: larger `ri` corresponds to higher screen position (top of glyph).
+    # Inside positive text region (outer half of bits_st: ri in [0.55*nr_s, 0.95*nr_s], cols > 0.52*nt_s),
+    # find the big "RAYINK 2.5UM" line (topmost bright band in `scr_st` top half).
+    # Verify upright glyph orientation of "RAYINK 2.5UM" both in 12-o'clock screen coords and raw polar rows:
+    # Restrict x to the first ~6 characters so arc curvature doesn't smear rows across the sector.
+    line_win = top_half[:, : top_half.shape[1] // 2]
+    row_has = line_win.any(axis=1)
+    row_spans = np.nonzero(np.diff(np.concatenate(([False], row_has, [False]))))[0].reshape(-1, 2)
+    assert len(row_spans) >= 2  # line 1 ("RAYINK 2.5UM") + line 2 ("5UM 2.5UM")
+    line1 = line_win[row_spans[0, 0]: row_spans[0, 1]]
+    # Split line1 into character bounding boxes along x
+    col_has = line1.any(axis=0)
+    edges = np.nonzero(np.diff(np.concatenate(([False], col_has, [False]))))[0].reshape(-1, 2)
+    assert len(edges) >= 5  # R, A, Y, I, N ...
+    # Char 1 is 'A' ("01110", ..., "10001"): center apex at top, open legs at bottom
+    char_a = line1[:, edges[1, 0]: edges[1, 1]]
+    ra = np.nonzero(char_a.any(axis=1))[0]
+    char_a = char_a[ra[0]: ra[-1] + 1]
+    mid_a = char_a.shape[1] // 2
+    assert char_a[0, mid_a] and not char_a[-1, mid_a] and char_a[-1, 0] and char_a[-1, -1]
+    # Char 2 is 'Y' ("10001", "10001", ..., "00100"): top rows have pixels near edges, bottom rows centered
+    char_y = line1[:, edges[2, 0]: edges[2, 1]]
+    ry = np.nonzero(char_y.any(axis=1))[0]
+    char_y = char_y[ry[0]: ry[-1] + 1]
+    mid_c = char_y.shape[1] // 2
+    assert char_y[0, mid_c] == 0 and char_y[-1, mid_c] == 1
+

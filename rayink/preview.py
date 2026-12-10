@@ -57,6 +57,7 @@ def plan_layout(
     source_kind="image",
     hybrid_plan=None,
     bytes_per_px=4.0,
+    sub_blocks=1,
 ):
     """Compute effective disc layout, storage/runtime estimates, and pitfall warnings."""
     sp = geometry.Spiral(geo)
@@ -128,6 +129,7 @@ def plan_layout(
         source_kind=source_kind,
         stripe_tracks=int(stripe_tracks),
         color_blocks=int(color_blocks),
+        sub_blocks=int(sub_blocks),
         warnings=warnings,
     )
     if hybrid_plan is not None:
@@ -147,13 +149,20 @@ def plan_layout(
         eff_um = 2.0 * r_fit_eff * 1000.0 / max(min(mw, mh), 1)
         map_mib = mw * mh * float(bytes_per_px) / (2 ** 20)
         if color_blocks > 0:
-            cell_len_um = color_blocks * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3
+            sub_div = max(1, int(sub_blocks))
+            cell_len_um = color_blocks * WOBBLE_CBS * float(geo["cb_nm"]) * 1e-3 / sub_div
             dither_cells = max(int(np.ceil(2.0 * np.pi * r_out_eff * 1000.0 / cell_len_um)), 4096)
             if eff_um > cell_len_um * 1.2:
-                warnings.append(
-                    "image resolution (%.1f um/px) is coarser than --color-blocks=%d cell (%.1f um)"
-                    % (eff_um, color_blocks, cell_len_um)
-                )
+                if sub_div > 1:
+                    warnings.append(
+                        "image resolution (%.1f um/px) is coarser than --color-blocks=%d --sub-blocks=%d cell (%.2f um)"
+                        % (eff_um, color_blocks, sub_div, cell_len_um)
+                    )
+                else:
+                    warnings.append(
+                        "image resolution (%.1f um/px) is coarser than --color-blocks=%d cell (%.1f um)"
+                        % (eff_um, color_blocks, cell_len_um)
+                    )
         else:
             dither_cells = max(int(nt), 4096)
         if eff_um > 100.0:

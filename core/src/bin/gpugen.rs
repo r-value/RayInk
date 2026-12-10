@@ -215,6 +215,7 @@ fn main() {
 
     assert!(job.lock.rds_max <= 12, "gpugen requires rds_max <= 12");
     assert!(job.lock.keep <= 24, "gpugen requires keep <= 24");
+    assert!(job.sub_divisions() == 1, "gpugen does not support sub_blocks > 1 (2.57 um mode); use CPU --fast instead");
 
     let api = load_dll(&dll);
     let lp = job.lock.params();
@@ -386,8 +387,7 @@ fn main() {
                             if step >= DC_PER_FRAME {
                                 let (_pat, p0, dp, boff) = j1.frame_target(m1.as_ref().as_ref(), idx, f);
                                 let (dbin, dq) = plan::phase_bin(dp);
-                                let mut blocks0 =
-                                    [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
+                                let mut blocks0 = [BlockTarget::uniform(0.0, 0.0, 0, 0.0); DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let pb = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
                                     let phi = ((pb.rem_euclid(1.0) * nphi).round() as u32 % phi_bins) as u16;
@@ -396,7 +396,7 @@ fn main() {
                                     dbin_flat.push(dbin);
                                     phi_flat.push(phi);
                                     if f == 0 {
-                                        blocks0[j] = BlockTarget { phase_b: pb, dphase: dp, dbin, dq };
+                                        blocks0[j] = BlockTarget::uniform(pb, dp, dbin, dq);
                                     }
                                 }
                                 if f == 0 {
@@ -406,8 +406,7 @@ fn main() {
                                 let (_pats, phbs, dphs) = j1.frame_block_targets(m1.as_ref().as_ref(), idx, f);
                                 let mut last_dp = f64::NAN;
                                 let mut last_bin = (0i32, 0.0f64);
-                                let mut blocks0 =
-                                    [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
+                                let mut blocks0 = [BlockTarget::uniform(0.0, 0.0, 0, 0.0); DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let dp = dphs[j];
                                     if dp != last_dp {
@@ -421,8 +420,7 @@ fn main() {
                                     dbin_flat.push(last_bin.0);
                                     phi_flat.push(phi);
                                     if f == 0 {
-                                        blocks0[j] =
-                                            BlockTarget { phase_b: pb, dphase: dp, dbin: last_bin.0, dq: last_bin.1 };
+                                        blocks0[j] = BlockTarget::uniform(pb, dp, last_bin.0, last_bin.1);
                                     }
                                 }
                                 if f == 0 {

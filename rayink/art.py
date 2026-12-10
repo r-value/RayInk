@@ -32,6 +32,7 @@ def fast_lock(g_m=3, snapped=True):
         bis_suffix=True,
         bis_phi_bins=128 if snapped else 16,
         super_block=True,
+        split_phi_bins=16,
     )
 
 
@@ -347,7 +348,7 @@ def radius_of_cluster(geometry, n):
 def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, lba0_psn=DATA_ZONE_FIRST_PSN,
              zone_um=50.0, stripe_tracks=300, lock=None, strategy=None, link="continuous", track_jitter=0.0,
              first_cluster=0, threads=0, gate_um=0.0, phase=None, color_blocks=0, dither_cells=0,
-             finish_mode="auto", finish_chain=0, batch_clusters=0):
+             finish_mode="auto", finish_chain=0, batch_clusters=0, sub_blocks=1):
     """Write `<out>.map` and return the job dict for the Rust core.
     `phase` (a complete phase model) takes precedence over zone_um / track_jitter."""
     nr, nt = srgb_polar.shape[:2]
@@ -361,6 +362,8 @@ def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, l
                gate_um=gate_um, out=out, threads=threads)
     if color_blocks:
         job["color_blocks"] = int(color_blocks)
+    if sub_blocks and int(sub_blocks) > 1:
+        job["sub_blocks"] = int(sub_blocks)
     if dither_cells:
         job["dither_cells"] = int(dither_cells)
     if finish_mode and finish_mode != "auto":
@@ -379,7 +382,7 @@ def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters
                        r_fit=None, mirror=False, rotate_turns=0.0, cell_um=0.0, stripe_tracks=0, lock=None,
                        strategy=None, link="continuous", first_cluster=0, threads=0, gate_um=0.0, phase=None,
                        color_blocks=0, dither_cells=0, finish_mode="auto", finish_chain=0, batch_clusters=0,
-                       binary=False, binary_method="threshold", threshold=128, invert=False):
+                       binary=False, binary_method="threshold", threshold=128, invert=False, sub_blocks=1):
     """Write a Cartesian mixture map `<out>.map` directly from `img` (chunked for low RAM)
     and return `(job, (w, h), im_used)`.
 
@@ -445,6 +448,8 @@ def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters
                gate_um=gate_um, out=out, threads=threads)
     if color_blocks:
         job["color_blocks"] = int(color_blocks)
+    if sub_blocks and int(sub_blocks) > 1:
+        job["sub_blocks"] = int(sub_blocks)
     if dither_cells:
         job["dither_cells"] = int(dither_cells)
     if finish_mode and finish_mode != "auto":

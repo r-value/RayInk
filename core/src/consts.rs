@@ -8,6 +8,7 @@ pub const FRAME_CBS: usize = 1932;
 pub const SYNC_CBS: usize = 30;
 pub const DC_PER_FRAME: usize = 28;
 pub const BLOCK_CBS: usize = 69;
+pub const HALF_BLOCK_CBS: usize = BLOCK_CBS / 2;
 pub const FRAMES: usize = 496;
 pub const FRAMES_PER_AU: usize = 31;
 pub const CLUSTER_CBS: usize = FRAME_CBS * FRAMES;

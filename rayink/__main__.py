@@ -98,7 +98,9 @@ def _resolve_args(a):
     if getattr(a, "block_group", None) is None:
         a.block_group = art.DEFAULT_MONO_BLOCK_GROUP if getattr(a, "mono", False) else 4
     if hasattr(a, "color_blocks") and a.color_blocks is None:
-        a.color_blocks = 1 if getattr(a, "mono", False) else 0
+        a.color_blocks = 1 if (getattr(a, "mono", False) or getattr(a, "sub_blocks", 1) > 1) else 0
+    if getattr(a, "sub_blocks", 1) > 1 and getattr(a, "color_blocks", 0) != 1:
+        raise SystemExit("--sub-blocks 2 requires --color-blocks 1")
     if hasattr(a, "cell_um") and a.cell_um is None:
         if getattr(a, "binary", False):
             a.cell_um = 0.0
@@ -231,6 +233,7 @@ def cmd_preview(a):
         color_blocks=a.color_blocks, cell_um=a.cell_um, nt=a.nt,
         stripe_tracks=a.stripe_tracks, img_size=img_size, r_fit=a.fit_radius,
         source_kind=source_kind, hybrid_plan=hybrid, bytes_per_px=bytes_per_px,
+        sub_blocks=a.sub_blocks,
     )
 
     if source_kind == "image":
@@ -369,9 +372,10 @@ def cmd_preview(a):
         arcs_str = ", ".join("%dc: %.2f mm" % (x["k"], x["r_mm"]) for x in info["dark_arcs"])
         print("parity dark arcs: %s" % arcs_str)
     if source_kind == "image":
-        print("cartesian map  : %dx%d -> %dx%d (%.1f um/px, %.1f MiB), r_fit=%.2f mm, dither_cells=%d, color_blocks=%d" % (
+        sub_tag = (", sub_blocks=%d" % info["sub_blocks"]) if info.get("sub_blocks", 1) > 1 else ""
+        print("cartesian map  : %dx%d -> %dx%d (%.1f um/px, %.1f MiB), r_fit=%.2f mm, dither_cells=%d, color_blocks=%d%s" % (
             *info["src_size"], *info["map_size"], info["eff_um"], info["map_mib"],
-            info["r_fit_mm"], info["dither_cells"], info["color_blocks"]))
+            info["r_fit_mm"], info["dither_cells"], info["color_blocks"], sub_tag))
     if is_mono:
         print("palette / mono : contrast %.1f:1, mean/p95 sRGB err %.3f / %.3f" % (
             contrast, res["stats"]["mean_abs_err_srgb"], res["stats"]["p95_abs_err_srgb"]))
@@ -383,6 +387,8 @@ def cmd_preview(a):
         print("coverage / OOG : uncovered %.2f%%, out-of-gamut %.2f%% (max clip %.3f), mean area R %.3f G %.3f B %.3f K %.3f" % (
             res["stats"]["uncovered_pct"], res["stats"]["out_of_gamut_pct"], res["stats"]["max_gamut_clip_srgb"],
             *res["stats"]["mean_area_fractions"]))
+    if a.sub_blocks > 1 and a.K < 0.70:
+        print("NOTE: at K=%.2f, 2.57 um half-blocks broaden spectral bandwidth; --K 0.80 --dark-period 6.0 tightens line purity at steeper angles" % a.K)
     for w in info["warnings"]:
         print("WARNING: %s" % w)
     print("saved: %s" % ", ".join(saved))
@@ -392,6 +398,8 @@ def cmd_generate(a):
     _resolve_args(a)
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
+    if a.sub_blocks > 1 and a.gpu:
+        raise SystemExit("--sub-blocks 2 is a CPU-only mode; use --fast for accelerated CPU generation")
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
     batch_clusters = 1024 if (a.fast and a.batch_clusters == 0) else a.batch_clusters
     geo, lba0, user = disc_setup(a)
@@ -429,7 +437,7 @@ def cmd_generate(a):
         r_fit = a.fit_radius or r_out
         if a.color_blocks > 0:
             # match the dither lattice to the sub-frame colour cell length at the outer radius
-            cell_len_um = a.color_blocks * WOBBLE_CBS * geo["cb_nm"] * 1e-3
+            cell_len_um = a.color_blocks * WOBBLE_CBS * geo["cb_nm"] * 1e-3 / max(1, a.sub_blocks)
             dither_cells = max(int(np.ceil(2.0 * np.pi * r_out * 1000.0 / cell_len_um)), 4096)
         else:
             dither_cells = max(a.nt, 4096)
@@ -441,6 +449,7 @@ def cmd_generate(a):
             color_blocks=a.color_blocks, dither_cells=dither_cells,
             finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
             binary=a.binary, binary_method=a.binary_method, threshold=a.threshold, invert=a.invert,
+            sub_blocks=a.sub_blocks,
         )
         # lightweight polar target for `verify` comparison previews
         nr_t = min(max(int(np.ceil((r_out - r_in) / 0.1)), 64), 1024)
@@ -448,8 +457,9 @@ def cmd_generate(a):
         srgb = art.sample_image(im_used, nr_t, nt_t, r_in, r_out, r_fit, a.mirror, a.rotate, nearest=a.binary)
         eff_um = 2.0 * r_fit * 1000.0 / min(mw, mh)
         bytes_per_px = 0.125 if a.binary else (1.0 if a.mono else len(palette))
-        print("cartesian map: %d x %d (%.1f um/px, %.1f MiB), dither_cells=%d, color_blocks=%d" % (
-            mw, mh, eff_um, mw * mh * bytes_per_px / 2 ** 20, dither_cells, a.color_blocks))
+        sub_tag = (", sub_blocks=%d" % a.sub_blocks) if a.sub_blocks > 1 else ""
+        print("cartesian map: %d x %d (%.1f um/px, %.1f MiB), dither_cells=%d, color_blocks=%d%s" % (
+            mw, mh, eff_um, mw * mh * bytes_per_px / 2 ** 20, dither_cells, a.color_blocks, sub_tag))
     else:
         # Radial grid of the mixture map.  In stripe mode the grid must start at r0:
         # core/src/gen.rs looks a row up from the absolute track number
@@ -491,7 +501,8 @@ def cmd_generate(a):
                            strategy=strategy, link=a.link, first_cluster=first_cluster, threads=a.threads,
                            gate_um=a.gate_um, phase=phase_model(a),
                            color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
-                           finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters)
+                           finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
+                           sub_blocks=a.sub_blocks)
     meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um, mono=bool(a.mono), binary=bool(a.binary))
     if hybrid is not None:
         meta["hybrid"] = udf.public_plan_summary(hybrid)
@@ -632,6 +643,8 @@ def cmd_verify(a):
         job["clusters"] = a.clusters
     acc_path = job["out"] + ".acc"
     if a.gpu:
+        if job.get("sub_blocks", 1) > 1:
+            raise SystemExit("CUDA verifier does not support sub_blocks > 1; rerun verify without --gpu")
         st = runner.verify_gpu(job, variants_every=a.variants_every, acc=(acc_path, nr, nt, r_in, r_out),
                                dll=a.gpu_dll, batch=a.gpu_batch)
     else:
@@ -750,6 +763,9 @@ def add_artwork_args(p):
     p.add_argument("--color-blocks", type=int, default=None,
                    help="DC blocks (5.14 um each) per colour/brightness cell along the track; 0 = whole frame (144 um), "
                         "1 = 5.14 um (default for --mono), 4 = ~20.6 um")
+    p.add_argument("--sub-blocks", type=int, choices=[1, 2], default=1,
+                   help="sub-divisions per DC block along the track: 1 = 5.14 um (default), "
+                        "2 = 2.57 um half-DC-block extreme mode (CPU only, requires --color-blocks 1)")
     bin_g = p.add_argument_group("monochrome binary options (extreme resolution)")
     bin_g.add_argument("--binary", action="store_true",
                        help="extreme-resolution 1-bit binary mode (implies --mono, --cell-um 0, --color-blocks 1, nearest-neighbour lookup)")
