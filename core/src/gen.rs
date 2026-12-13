@@ -635,6 +635,8 @@ impl Job {
                     let p1 = p1_opt.unwrap();
                     let (dp1, cphb1) = resolve(p1);
                     let (dbin1, dq1) = bin_of(dp1);
+                    let pl0 = self.palette[p0].plain;
+                    let pl1 = self.palette[p1].plain;
                     if n_trans == 1 {
                         blocks[j] = BlockTarget::split_at(
                             cphb0[j],
@@ -647,7 +649,8 @@ impl Job {
                             dp1,
                             dbin1,
                             dq1,
-                        );
+                        )
+                        .with_plain(pl0, pl1);
                     } else if n_trans == 2 && !need_mask {
                         blocks[j] = BlockTarget::split_at(
                             cphb0[j],
@@ -660,9 +663,11 @@ impl Job {
                             dp1,
                             dbin1,
                             dq1,
-                        );
+                        )
+                        .with_plain(pl0, pl1);
                     } else {
-                        blocks[j] = BlockTarget::masked(cphb0[j], dp0, dbin0, dq0, mask, cphb1[j], dp1, dbin1, dq1);
+                        blocks[j] = BlockTarget::masked(cphb0[j], dp0, dbin0, dq0, mask, cphb1[j], dp1, dbin1, dq1)
+                            .with_plain(pl0, pl1);
                     }
                 }
             }

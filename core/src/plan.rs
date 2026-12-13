@@ -86,6 +86,8 @@ pub struct BlockTarget {
     pub dphase2: f64,
     pub dbin2: i32,
     pub dq2: f64,
+    pub plain0: bool,
+    pub plain1: bool,
 }
 
 impl BlockTarget {
@@ -104,7 +106,16 @@ impl BlockTarget {
             dphase2: 0.0,
             dbin2: 0,
             dq2: 0.0,
+            plain0: false,
+            plain1: false,
         }
+    }
+
+    #[inline]
+    pub fn with_plain(mut self, plain0: bool, plain1: bool) -> Self {
+        self.plain0 = plain0;
+        self.plain1 = plain1;
+        self
     }
 
     #[inline]
@@ -135,6 +146,8 @@ impl BlockTarget {
             dphase2,
             dbin2,
             dq2,
+            plain0: false,
+            plain1: false,
         }
     }
 
@@ -177,6 +190,8 @@ impl BlockTarget {
             dphase2,
             dbin2,
             dq2,
+            plain0: false,
+            plain1: false,
         }
     }
 }
@@ -603,6 +618,35 @@ fn fill_cbuf_mask12(
     }
 }
 
+const SEAM_SUPPRESS_CBS: usize = 6;
+const SEAM_SUPPRESS_GAMMA: f32 = 0.35;
+
+fn apply_dark_suppress(
+    cbuf: &mut [f32; BLOCK_CBS],
+    is_dark: &[bool; BLOCK_CBS],
+    p_bright: f64,
+    dp_bright: f64,
+) {
+    if dp_bright <= 0.0 {
+        return;
+    }
+    let two_pi = std::f64::consts::TAU;
+    let (mut s, mut c) = (two_pi * p_bright).sin_cos();
+    let (sd, cd) = (two_pi * dp_bright).sin_cos();
+    for i in 0..BLOCK_CBS {
+        if is_dark[i] {
+            let lo = i.saturating_sub(SEAM_SUPPRESS_CBS);
+            let hi = (i + SEAM_SUPPRESS_CBS).min(BLOCK_CBS - 1);
+            if (lo..=hi).any(|m| !is_dark[m]) {
+                cbuf[i] -= SEAM_SUPPRESS_GAMMA * (c as f32);
+            }
+        }
+        let nc = c * cd - s * sd;
+        s = s * cd + c * sd;
+        c = nc;
+    }
+}
+
 #[inline]
 fn fill_cbuf_split_shape(
     cbuf: &mut [f32; BLOCK_CBS],
@@ -611,14 +655,37 @@ fn fill_cbuf_split_shape(
     p1: f64,
     dp1: f64,
     shape: u16,
+    plain0: bool,
+    plain1: bool,
 ) {
     if shape == 0 {
         fill_cbuf(cbuf, p0, dp0);
-    } else if (shape & 0x8000) != 0 {
+        return;
+    }
+    if (shape & 0x8000) != 0 {
         let s1 = (shape & 0x7FFF) as usize;
         fill_cbuf_split_at(cbuf, p0, dp0, s1, 0, p1 + dp1 * s1 as f64, dp1);
+        if plain0 ^ plain1 {
+            let mut is_dark = [false; BLOCK_CBS];
+            for k in 0..BLOCK_CBS {
+                is_dark[k] = (k >= s1) ^ plain0;
+            }
+            let (pb, dpb) = if plain1 { (p0, dp0) } else { (p1, dp1) };
+            apply_dark_suppress(cbuf, &is_dark, pb, dpb);
+        }
     } else {
         fill_cbuf_mask12(cbuf, p0, dp0, p1, dp1, shape);
+        if plain0 ^ plain1 {
+            let mut is_dark = [false; BLOCK_CBS];
+            for (slot_i, &(a, b)) in SPLIT_SLOTS_12.iter().enumerate() {
+                let dark = (((shape >> slot_i) & 1) != 0) ^ plain0;
+                for k in a..b {
+                    is_dark[k] = dark;
+                }
+            }
+            let (pb, dpb) = if plain1 { (p0, dp0) } else { (p1, dp1) };
+            apply_dark_suppress(cbuf, &is_dark, pb, dpb);
+        }
     }
 }
 
@@ -636,6 +703,21 @@ fn fill_cbuf_target(cbuf: &mut [f32; BLOCK_CBS], bt: &BlockTarget) {
             bt.phase_b2,
             bt.dphase2,
         );
+        if bt.plain0 ^ bt.plain1 {
+            let s1 = bt.split_cb as usize;
+            let s2 = bt.split_cb2 as usize;
+            let mut is_dark = [false; BLOCK_CBS];
+            for k in 0..BLOCK_CBS {
+                let is_1 = if s2 == 0 { k >= s1 } else { k >= s1 && k < s2 };
+                is_dark[k] = is_1 ^ bt.plain0;
+            }
+            let (pb, dpb) = if bt.plain1 {
+                (bt.phase_b, bt.dphase)
+            } else {
+                (bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64), bt.dphase2)
+            };
+            apply_dark_suppress(cbuf, &is_dark, pb, dpb);
+        }
     } else {
         fill_cbuf(cbuf, bt.phase_b, bt.dphase);
         let mut c1 = [0f32; BLOCK_CBS];
@@ -644,6 +726,18 @@ fn fill_cbuf_target(cbuf: &mut [f32; BLOCK_CBS], bt: &BlockTarget) {
             if ((bt.mask >> k) & 1) != 0 {
                 cbuf[k] = c1[k];
             }
+        }
+        if bt.plain0 ^ bt.plain1 {
+            let mut is_dark = [false; BLOCK_CBS];
+            for k in 0..BLOCK_CBS {
+                is_dark[k] = (((bt.mask >> k) & 1) != 0) ^ bt.plain0;
+            }
+            let (pb, dpb) = if bt.plain1 {
+                (bt.phase_b, bt.dphase)
+            } else {
+                (bt.phase_b2, bt.dphase2)
+            };
+            apply_dark_suppress(cbuf, &is_dark, pb, dpb);
         }
     }
 }
@@ -1577,7 +1671,7 @@ impl Planner {
                     }
                 } else if split_memoizable {
                     let p_a0 = bt.phase_b;
-                    let (dbin0, dq0, p0_eff, mut dbin1, mut dq1, p1_eff, shape) =
+                    let (dbin0, dq0, p0_eff, mut dbin1, mut dq1, p1_eff, shape, plain0, mut plain1) =
                         if bt.split_cb > 0 && bt.split_cb2 == 0 {
                             let p_b0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
                             let mut q1 = if bt.split_cb == HALF_BLOCK_CBS as u8 {
@@ -1589,11 +1683,11 @@ impl Planner {
                                 q1 = 0;
                             }
                             if q1 == 0 {
-                                (bt.dbin2, bt.dq2, p_b0, 0i32, 0.0f64, 0.0f64, 0u16)
+                                (bt.dbin2, bt.dq2, p_b0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain1, false)
                             } else if (q1 as usize) >= BLOCK_CBS {
-                                (bt.dbin, bt.dq, p_a0, 0i32, 0.0f64, 0.0f64, 0u16)
+                                (bt.dbin, bt.dq, p_a0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain0, false)
                             } else {
-                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, 0x8000u16 | q1)
+                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, 0x8000u16 | q1, bt.plain0, bt.plain1)
                             }
                         } else {
                             let (p_b0, mut raw_mask12) = if bt.split_cb > 0 {
@@ -1622,14 +1716,15 @@ impl Planner {
                                 raw_mask12 = (raw_mask12 & 0xFE0) | (if b5 != 0 { 0x01F } else { 0 });
                             }
                             if (raw_mask12 & 1) != 0 {
-                                (bt.dbin2, bt.dq2, p_b0, bt.dbin, bt.dq, p_a0, (!raw_mask12) & 0xFFF)
+                                (bt.dbin2, bt.dq2, p_b0, bt.dbin, bt.dq, p_a0, (!raw_mask12) & 0xFFF, bt.plain1, bt.plain0)
                             } else {
-                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, raw_mask12)
+                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, raw_mask12, bt.plain0, bt.plain1)
                             }
                         };
                     if shape == 0 {
                         dbin1 = 0;
                         dq1 = 0.0;
+                        plain1 = false;
                     }
                     let nphi_s = lp.split_phi_bins.min(255);
                     let nphi_f = nphi_s as f64;
@@ -1697,6 +1792,8 @@ impl Planner {
                                     phi1 as f64 / nphi_f,
                                     dq1,
                                     shape,
+                                    plain0,
+                                    plain1,
                                 );
                                 have_c = true;
                             }
@@ -1723,6 +1820,8 @@ impl Planner {
                                     phi1 as f64 / nphi_f,
                                     dq1,
                                     shape,
+                                    plain0,
+                                    plain1,
                                 );
                                 have_c = true;
                             }
@@ -2337,22 +2436,38 @@ mod tests {
         for s1 in [21usize, 34usize] {
             let mut cm2 = [0f32; BLOCK_CBS];
             let mut cs2 = [0f32; BLOCK_CBS];
-            fill_cbuf_split_shape(&mut cm2, p0, dp0, p1, dp1, 0x8000u16 | (s1 as u16));
+            fill_cbuf_split_shape(&mut cm2, p0, dp0, p1, dp1, 0x8000u16 | (s1 as u16), false, false);
             fill_cbuf_split_at(&mut cs2, p0, dp0, s1, 0, p1 + dp1 * s1 as f64, dp1);
             assert!((0..BLOCK_CBS).all(|k| (cm2[k] - cs2[k]).abs() < 1e-5));
         }
 
         let mut cm3 = [0f32; BLOCK_CBS];
         let mut cs3 = [0f32; BLOCK_CBS];
-        fill_cbuf_split_shape(&mut cm3, p0, dp0, p1, dp1, 0b0000_1111_1100);
+        fill_cbuf_split_shape(&mut cm3, p0, dp0, p1, dp1, 0b0000_1111_1100, false, false);
         fill_cbuf_split_at(&mut cs3, p0, dp0, 11, 46, p1 + dp1 * 11.0, dp1);
         assert!((0..BLOCK_CBS).all(|k| (cm3[k] - cs3[k]).abs() < 1e-5));
 
         let mask4: u128 = (((1u128 << 12) - 1) << 11) | (((1u128 << 12) - 1) << 34) | (((1u128 << 12) - 1) << 57);
         let mut cm4 = [0f32; BLOCK_CBS];
         let mut ct4 = [0f32; BLOCK_CBS];
-        fill_cbuf_split_shape(&mut cm4, p0, dp0, p1, dp1, 0b1100_1100_1100);
+        fill_cbuf_split_shape(&mut cm4, p0, dp0, p1, dp1, 0b1100_1100_1100, false, false);
         fill_cbuf_target(&mut ct4, &BlockTarget::masked(p0, dp0, dbin0, dq0, mask4, p1, dp1, dbin1, dq1));
         assert!((0..BLOCK_CBS).all(|k| (cm4[k] - ct4[k]).abs() < 1e-6));
+
+        // Pure seam suppression (#3B): affects only dark bits within SEAM_SUPPRESS_CBS of seam;
+        // interior dark bits (> SEAM_SUPPRESS_CBS from seam) and all bright bits remain untouched.
+        let mut c_plain0 = [0f32; BLOCK_CBS];
+        let mut c_plain1 = [0f32; BLOCK_CBS];
+        fill_cbuf_split_shape(&mut c_plain0, p0, dp0, p1, dp1, 0b1111_0000_0000, false, false);
+        fill_cbuf_split_shape(&mut c_plain1, p0, dp0, p1, dp1, 0b1111_0000_0000, false, true);
+        // Slots 8..11 -> cb 46..69 are dark (seg 1), slots 0..7 -> cb 0..45 are bright (seg 0).
+        // Seam at cb 46: dark bits 46..=51 are within 6 cb of cb 45; dark bits 52..69 are interior.
+        for k in 0..46 {
+            assert!((c_plain0[k] - c_plain1[k]).abs() < 1e-7, "bright cb {k} changed");
+        }
+        for k in 52..BLOCK_CBS {
+            assert!((c_plain0[k] - c_plain1[k]).abs() < 1e-7, "interior dark cb {k} changed");
+        }
+        assert!((46..52).any(|k| (c_plain0[k] - c_plain1[k]).abs() > 1e-3), "seam dark cb untouched");
     }
 }
