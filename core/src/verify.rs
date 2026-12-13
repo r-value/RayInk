@@ -22,6 +22,7 @@ pub struct FrameRec {
     pub bound: f32,
     pub r_mm: f32,
     pub az: f32,
+    pub az_span: f32,
 }
 
 pub struct ClusterRec {
@@ -120,15 +121,18 @@ pub fn verify_cluster(
                     c = nc;
                 }
                 let xc = x0 + (n0 + n1) as f64 * 0.5;
+                let r_mm = g.radius_mm(xc);
+                let cbs = (n1 - n0) as u16;
                 frames.push(FrameRec {
                     pat: pat as u8,
                     designed,
-                    cbs: (n1 - n0) as u16,
+                    cbs,
                     re: re as f32,
                     im: im as f32,
                     bound: bound as f32,
-                    r_mm: g.radius_mm(xc) as f32,
-                    az: (g.turns(xc) + g.theta0_turns).fract() as f32,
+                    r_mm: r_mm as f32,
+                    az: (g.turns(xc) + g.theta0_turns).rem_euclid(1.0) as f32,
+                    az_span: ((cbs as f64) * g.cb_nm * 1e-6 / (std::f64::consts::TAU * r_mm)) as f32,
                 });
             }
             continue;
@@ -165,15 +169,18 @@ pub fn verify_cluster(
                 }
             }
             let xc = x0 + ((j0 + j1) * BLOCK_CBS) as f64 * 0.5;
+            let r_mm = g.radius_mm(xc);
+            let cbs = ((j1 - j0) * BLOCK_CBS) as u16;
             frames.push(FrameRec {
                 pat: pat as u8,
                 designed,
-                cbs: ((j1 - j0) * BLOCK_CBS) as u16,
+                cbs,
                 re: re as f32,
                 im: im as f32,
                 bound: bound as f32,
-                r_mm: g.radius_mm(xc) as f32,
-                az: (g.turns(xc) + g.theta0_turns).fract() as f32,
+                r_mm: r_mm as f32,
+                az: (g.turns(xc) + g.theta0_turns).rem_euclid(1.0) as f32,
+                az_span: ((cbs as f64) * g.cb_nm * 1e-6 / (std::f64::consts::TAU * r_mm)) as f32,
             });
             j0 = j1;
         }
@@ -364,14 +371,7 @@ pub fn verify(
                     ncbs[p] += cbs_u64;
                 }
                 if nr > 0 {
-                    let ri = ((fr.r_mm as f64 - r_in) / (r_out - r_in) * nr as f64).floor();
-                    if ri >= 0.0 && (ri as usize) < nr {
-                        let ti = ((fr.az as f64) * nt as f64) as usize % nt;
-                        let c = ri as usize * nt + ti;
-                        accmap[(c * k + p) * 2] += fr.re;
-                        accmap[(c * k + p) * 2 + 1] += fr.im;
-                        accn[c * k + p] += fr.cbs as f32;
-                    }
+                    deposit_acc_span(&mut accmap, &mut accn, nr, nt, k, r_in, r_out, fr);
                 }
             }
         }
@@ -432,4 +432,86 @@ pub fn verify(
     stats.seconds = t0.elapsed().as_secs_f64();
     prof::dump();
     stats
+}
+
+fn deposit_acc_span(
+    accmap: &mut [f32],
+    accn: &mut [f32],
+    nr: usize,
+    nt: usize,
+    k: usize,
+    r_in: f64,
+    r_out: f64,
+    fr: &FrameRec,
+) {
+    let ri_f = ((fr.r_mm as f64 - r_in) / (r_out - r_in) * nr as f64).floor();
+    if ri_f < 0.0 || (ri_f as usize) >= nr {
+        return;
+    }
+    let ri = ri_f as usize;
+    let p = fr.pat as usize;
+    let nt_f = nt as f64;
+    let span_bins = (fr.az_span as f64) * nt_f;
+    let center_bin = (fr.az as f64) * nt_f;
+    if span_bins <= 1e-6 {
+        let ti = (center_bin.floor() as isize).rem_euclid(nt as isize) as usize;
+        let c = ri * nt + ti;
+        accmap[(c * k + p) * 2] += fr.re;
+        accmap[(c * k + p) * 2 + 1] += fr.im;
+        accn[c * k + p] += fr.cbs as f32;
+        return;
+    }
+    let a = center_bin - 0.5 * span_bins;
+    let b = center_bin + 0.5 * span_bins;
+    let t_lo = a.floor() as isize;
+    let t_hi = b.ceil() as isize;
+    for t in t_lo..t_hi {
+        let lo = a.max(t as f64);
+        let hi = b.min((t + 1) as f64);
+        let ov = hi - lo;
+        if ov > 0.0 {
+            let w = (ov / span_bins) as f32;
+            let ti = t.rem_euclid(nt as isize) as usize;
+            let c = ri * nt + ti;
+            accmap[(c * k + p) * 2] += fr.re * w;
+            accmap[(c * k + p) * 2 + 1] += fr.im * w;
+            accn[c * k + p] += (fr.cbs as f32) * w;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acc_span_deposition_conserves_energy_and_wraps() {
+        let (nr, nt, k) = (2usize, 100usize, 2usize);
+        let mut accmap = vec![0f32; nr * nt * k * 2];
+        let mut accn = vec![0f32; nr * nt * k];
+        // Span covering 3.5 bins centered near 0/1 wrap boundary (az = 0.005 -> bin 0.5, span = 3.5 bins => [-1.25..2.25])
+        let fr = FrameRec {
+            pat: 0,
+            designed: true,
+            cbs: 35,
+            re: 14.0,
+            im: -7.0,
+            bound: 20.0,
+            r_mm: 30.25,
+            az: 0.005,
+            az_span: 0.035,
+        };
+        deposit_acc_span(&mut accmap, &mut accn, nr, nt, k, 30.0, 31.0, &fr);
+
+        let sum_re: f32 = accmap.iter().step_by(2).sum();
+        let sum_im: f32 = accmap.iter().skip(1).step_by(2).sum();
+        let sum_n: f32 = accn.iter().sum();
+        assert!((sum_re - 14.0).abs() < 1e-4, "sum_re={sum_re}");
+        assert!((sum_im - (-7.0)).abs() < 1e-4, "sum_im={sum_im}");
+        assert!((sum_n - 35.0).abs() < 1e-4, "sum_n={sum_n}");
+        // Bins touched: ti=98 (0.25/3.5), 99 (1/3.5), 0 (1/3.5), 1 (1/3.5), 2 (0.25/3.5)
+        for (ti, exp_n) in [(98, 2.5), (99, 10.0), (0, 10.0), (1, 10.0), (2, 2.5), (3, 0.0)] {
+            assert!((accn[ti * k] - exp_n).abs() < 1e-4, "ti={ti} got {}", accn[ti * k]);
+        }
+    }
 }
