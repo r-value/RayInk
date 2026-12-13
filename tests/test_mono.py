@@ -222,7 +222,7 @@ def test_mono_card_plan_and_miniature_build(tmp_path):
         if b["content"][0] == "mono-rings":
             assert b["job"].get("sub_blocks", 1) == 1
         else:
-            assert b["job"].get("sub_blocks") == 2
+            assert b["job"].get("sub_blocks") == 23
 
 
 def test_subblock_2_57um_end_to_end(tmp_path):
@@ -645,5 +645,116 @@ def test_mono_card_2_5um_resolution_fidelity(tmp_path):
     assert max(block_end) == 0
     used = {p["name"]: p for p in v["patterns"] if p["frames"] > 50}
     assert set(used) == {"L555", "K"}
+
+
+def test_exact_edge_subblock_23_end_to_end(tmp_path):
+    from rayink import core
+    from rayink.ref.bdconst import FRAME_CBS, FRAMES_PER_CLUSTER, RUB_CBS, RUN_IN_CBS, WOBBLE_CBS
+
+    geo = runner.NOMINAL_GEOMETRY
+    sp = geometry.Spiral(geo)
+    cb_um = float(geo["cb_nm"]) * 1e-3
+    hp_25 = 0.5 * WOBBLE_CBS * cb_um
+
+    # Build a high-res polar-bit 2.57 um vertical bar grating at r = 34.524..35.724 mm
+    r_in, r_out = 34.524, 35.724
+    r_mid = 0.5 * (r_in + r_out)
+    arc_mid = 2.0 * np.pi * r_mid * 1000.0 / 12.0
+    nt = int(np.ceil(arc_mid / (0.0625 * WOBBLE_CBS * cb_um)))
+    a_um = (np.arange(nt) + 0.5) / nt * arc_mid
+    bits = ((np.floor(a_um / hp_25).astype(np.int64) % 2) == 0)[None, :]
+    map_path = tmp_path / "bars_257.bit"
+    map_path.write_bytes(art.pack_bits(bits))
+
+    c_mid = int(round(float(sp.cluster_of_radius(r_mid))))
+    lba0_psn = 0x100000 + c_mid * 32
+    pal = art.mono_patterns_for(art.DEFAULT_K, 555.0, art.DEFAULT_DARK_PERIOD, CHANNEL_BIT_NM)
+    period_L = pal[0]["period_cb"]
+
+    def gauss_k(sig_cb):
+        rad = int(np.ceil(3.0 * sig_cb))
+        t = np.arange(-rad, rad + 1, dtype=np.float64)
+        k = np.exp(-0.5 * (t / sig_cb) ** 2)
+        return k / k.sum()
+
+    k10 = gauss_k(10.0)
+    k14 = gauss_k(14.0)
+
+    def run_sub(sub_blocks, fast_mode):
+        phase = dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=2, seed=7)
+        if fast_mode:
+            phase["block_phi_bins"] = 8
+        lock = art.fast_lock(g_m=3, snapped=True) if fast_mode else art.default_lock()
+        out_img = tmp_path / f"bars_s{sub_blocks}_f{int(fast_mode)}.img"
+        n_cl = 16
+        job = dict(
+            geometry=geo, lba0_psn=lba0_psn, first_cluster=0, clusters=n_cl,
+            palette=pal, phase=phase, fallback=1, lock=lock, link="continuous",
+            stripe_tracks=0, color_blocks=1, sub_blocks=sub_blocks, out=str(out_img),
+            map=dict(path=str(map_path), kind="polar-bit", nr=1, nt=nt, repeat=12,
+                     r_in_mm=r_in, r_out_mm=r_out),
+        )
+        g = runner.generate(job, fast=fast_mode, quiet=True)
+        v = runner.verify(job, variants_every=4, quiet=True)
+        assert g["bridge_failures"] == 0 and g["tail_mismatch"] == 0
+        assert v["chain_breaks"] == 0
+        block_end = [v["variant_diff_bits"][k] for k in range(16) if k % 4 in (0, 1)]
+        assert max(block_end) == 0
+
+        # Decode physical NRZI channel-bit levels from disk and measure local L555 contrast
+        states = np.fromfile(str(out_img) + ".states", dtype=np.int32).reshape(-1, 4)
+        b10, d10, b14, d14 = [], [], [], []
+        with open(out_img, "rb") as f_img:
+            for ci in range(n_cl):
+                user = f_img.read(CLUSTER_USER_BYTES)
+                rows = core.ecc_cluster(user, lba0_psn + 32 * ci, 0)
+                st = tuple(int(x) for x in states[ci])
+                cbs, _, _, _ = core.modulate(rows, frame0=0, state=st, strategy=0, want_margin=False)
+                lv = np.where((np.cumsum(cbs, dtype=np.int32) & 1) == 0, st[0], -st[0]).astype(np.float64)
+                x_start = (c_mid + ci) * RUB_CBS + RUN_IN_CBS
+                xs = np.arange(x_start, x_start + FRAMES_PER_CLUSTER * FRAME_CBS, dtype=np.float64)
+                zL = lv * np.exp(-2j * np.pi * xs / period_L)
+                I10 = np.abs(np.convolve(zL, k10, mode="same")) ** 2
+                I14 = np.abs(np.convolve(zL, k14, mode="same")) ** 2
+                # Evaluate across designed frames (excluding sync & outer margins)
+                sl = slice(120, 430 * FRAME_CBS)
+                az = (sp.turns_of_x(xs[sl]) * 12.0) % 1.0
+                gt = bits[0, (az * nt).astype(int) % nt]
+                b10.append(float(I10[sl][gt].mean()))
+                d10.append(float(I10[sl][~gt].mean()))
+                b14.append(float(I14[sl][gt].mean()))
+                d14.append(float(I14[sl][~gt].mean()))
+        bd10 = float(np.mean(b10) / np.mean(d10))
+        bd14 = float(np.mean(b14) / np.mean(d14))
+        mich14 = float((np.mean(b14) - np.mean(d14)) / (np.mean(b14) + np.mean(d14)))
+        return bd10, bd14, mich14
+
+    bd10_s2, bd14_s2, mich14_s2 = run_sub(2, True)
+    bd10_s23_f, bd14_s23_f, mich14_s23_f = run_sub(23, True)
+    bd10_s23_ex, bd14_s23_ex, mich14_s23_ex = run_sub(23, False)
+
+    assert bd14_s2 < 2.7, (bd10_s2, bd14_s2, mich14_s2)
+    assert bd14_s23_f >= 3.2 and bd10_s23_f >= 5.5, (bd10_s23_f, bd14_s23_f, mich14_s23_f)
+    assert bd14_s23_ex >= 3.2 and mich14_s23_f - mich14_s2 >= 0.12, (
+        (bd14_s2, mich14_s2), (bd14_s23_f, mich14_s23_f), (bd14_s23_ex, mich14_s23_ex)
+    )
+
+    # CLI --binary --sub-blocks 23 --fast end-to-end + invalid --sub-blocks 70 rejection
+    src = tmp_path / "src_23.png"
+    cb_arr = (((np.arange(128)[:, None] + np.arange(128)[None, :]) % 2) * 255).astype(np.uint8)
+    Image.fromarray(cb_arr, mode="L").save(src)
+    out_cli = tmp_path / "cli_23.img"
+    main(["generate", "--image", str(src), "--out", str(out_cli),
+          "--binary", "--sub-blocks", "23", "--clusters", "4", "--fast"])
+    job_cli = json.loads((tmp_path / "cli_23.img.job.json").read_text(encoding="utf-8"))
+    assert job_cli["sub_blocks"] == 23 and job_cli["color_blocks"] == 1
+    main(["verify", "--job", str(tmp_path / "cli_23.img.job.json"), "--clusters", "4", "--variants-every", "2"])
+    ver = json.loads((tmp_path / "cli_23.img.verify.json").read_text(encoding="utf-8"))
+    assert ver["chain_breaks"] == 0
+
+    with pytest.raises(SystemExit):
+        main(["generate", "--image", str(src), "--out", str(tmp_path / "bad70.img"),
+              "--binary", "--sub-blocks", "70"])
+
 
 

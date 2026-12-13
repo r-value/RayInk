@@ -231,7 +231,7 @@ pub struct Job {
     #[serde(default)]
     pub color_blocks: usize,
     /// Sub-divisions per DC block along the track: 0 or 1 = whole DC block (5.14 um),
-    /// 2 = half DC block (34/35 cbs, ~2.57 um).
+    /// 2 = half DC block (~2.57 um), up to 69 (e.g. 23 = 3-cb 17PP word exact edge, ~0.22 um).
     #[serde(default)]
     pub sub_blocks: usize,
     pub out: String,
@@ -326,13 +326,13 @@ impl Job {
             self.color_blocks
         }
     }
-    /// Sub-divisions per DC block along the track (`1` or `2`).
+    /// Sub-divisions per DC block along the track (`1..=BLOCK_CBS`).
     #[inline]
     pub fn sub_divisions(&self) -> usize {
         match self.sub_blocks {
             0 | 1 => 1,
-            2 => 2,
-            other => panic!("unsupported sub_blocks {} (expected 1 or 2)", other),
+            s if s <= BLOCK_CBS => s,
+            other => panic!("unsupported sub_blocks {} (expected 1..={})", other, BLOCK_CBS),
         }
     }
     #[inline]
@@ -486,11 +486,94 @@ impl Job {
         (pats, phs, dphs)
     }
 
+    /// Merged per-sub-block target runs inside frame `f` when `sub_divisions() > 1`:
+    /// appends `(pat, n0_in_frame, n1_in_frame, phase_at_n0, dp)` covering `0..FRAME_CBS` sequentially.
+    pub fn frame_sub_runs(
+        &self,
+        map: Option<&MixMap>,
+        idx: u64,
+        f: usize,
+        out: &mut Vec<(usize, usize, usize, f64, f64)>,
+    ) {
+        out.clear();
+        let subs = self.sub_divisions();
+        let g = &self.geometry;
+        let x0 = g.frame_x(self.zone_cluster(idx), f);
+        let turns_f0 = g.turns(x0);
+        let r_f0 = g.radius_mm(x0);
+        let dturns = (g.cb_nm * 1e-6) / (std::f64::consts::TAU * r_f0);
+        let mut cached: [Option<(f64, [f64; DC_PER_FRAME])>; 8] = [None; 8];
+        let mut resolve = |pat: usize| -> (f64, [f64; DC_PER_FRAME]) {
+            if pat < cached.len() {
+                if let Some(hit) = cached[pat] {
+                    return hit;
+                }
+                let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                cached[pat] = Some((dp, cphb));
+                (dp, cphb)
+            } else {
+                let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                (dp, cphb)
+            }
+        };
+        for j in 0..DC_PER_FRAME {
+            let fbase = j * BLOCK_CBS;
+            let base = fbase as f64;
+            let mut run_pat = 0usize;
+            let mut run_a = 0usize;
+            let mut run_b = 0usize;
+            for s in 0..subs {
+                let cb_a = (s * BLOCK_CBS) / subs;
+                let cb_b = ((s + 1) * BLOCK_CBS) / subs;
+                let center = 0.5 * (cb_a + cb_b) as f64;
+                let pat = self.choose_at_rt(map, r_f0, turns_f0 + (base + center) * dturns);
+                if s == 0 {
+                    run_pat = pat;
+                    run_a = cb_a;
+                    run_b = cb_b;
+                } else if pat == run_pat {
+                    run_b = cb_b;
+                } else {
+                    let (dp, cphb) = resolve(run_pat);
+                    out.push((run_pat, fbase + run_a, fbase + run_b, cphb[j] + dp * run_a as f64, dp));
+                    run_pat = pat;
+                    run_a = cb_a;
+                    run_b = cb_b;
+                }
+            }
+            let (dp, cphb) = resolve(run_pat);
+            out.push((run_pat, fbase + run_a, fbase + BLOCK_CBS, cphb[j] + dp * run_a as f64, dp));
+        }
+    }
+
     fn build_frame_job(&self, map: Option<&MixMap>, idx: u64, f: usize, bis: [u8; 3]) -> FrameJob {
         let step = self.color_step();
         let snap = self.phase.block_phi_bins > 0;
-        if self.sub_divisions() == 2 {
-            let (pats, phs, dphs) = self.frame_half_targets(map, idx, f);
+        let subs = self.sub_divisions();
+        if subs > 1 {
+            let g = &self.geometry;
+            let x0 = g.frame_x(self.zone_cluster(idx), f);
+            let turns_f0 = g.turns(x0);
+            let r_f0 = g.radius_mm(x0);
+            let dturns = (g.cb_nm * 1e-6) / (std::f64::consts::TAU * r_f0);
+            let mut cached: [Option<(f64, [f64; DC_PER_FRAME])>; 8] = [None; 8];
+            let mut resolve = |pat: usize| -> (f64, [f64; DC_PER_FRAME]) {
+                if pat < cached.len() {
+                    if let Some(hit) = cached[pat] {
+                        return hit;
+                    }
+                    let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                    let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                    cached[pat] = Some((dp, cphb));
+                    (dp, cphb)
+                } else {
+                    let (p0, dp) = frame_phase(g, &self.phase, &self.palette[pat], x0);
+                    let cphb = frame_block_phases(&self.phase, &self.palette[pat], x0, p0, dp);
+                    (dp, cphb)
+                }
+            };
             let mut blocks = [BlockTarget::uniform(0.0, 0.0, 0, 0.0); DC_PER_FRAME];
             let mut last_dp = f64::NAN;
             let mut last_bin = (0i32, 0.0f64);
@@ -502,23 +585,85 @@ impl Job {
                 last_bin
             };
             for j in 0..DC_PER_FRAME {
-                let p0 = pats[2 * j];
-                let p1 = pats[2 * j + 1];
-                let (dbin0, dq0) = bin_of(dphs[2 * j]);
-                if p0 == p1 {
-                    blocks[j] = BlockTarget::uniform(phs[2 * j], dphs[2 * j], dbin0, dq0);
+                let base = (j * BLOCK_CBS) as f64;
+                let mut p0 = 0usize;
+                let mut prev_pat = 0usize;
+                let mut p1_opt: Option<usize> = None;
+                let mut n_trans = 0usize;
+                let mut s1_cb = 0u8;
+                let mut s2_cb = 0u8;
+                let mut need_mask = false;
+                let mut mask = 0u128;
+                for s in 0..subs {
+                    let cb_a = (s * BLOCK_CBS) / subs;
+                    let cb_b = ((s + 1) * BLOCK_CBS) / subs;
+                    let center = 0.5 * (cb_a + cb_b) as f64;
+                    let pat = self.choose_at_rt(map, r_f0, turns_f0 + (base + center) * dturns);
+                    if s == 0 {
+                        p0 = pat;
+                        prev_pat = pat;
+                    } else {
+                        if pat != p0 {
+                            if p1_opt.is_none() {
+                                p1_opt = Some(pat);
+                            } else if p1_opt != Some(pat) {
+                                need_mask = true;
+                            }
+                            mask |= ((1u128 << (cb_b - cb_a)) - 1) << cb_a;
+                        }
+                        if pat != prev_pat {
+                            n_trans += 1;
+                            if n_trans == 1 {
+                                s1_cb = cb_a as u8;
+                            } else if n_trans == 2 {
+                                s2_cb = cb_a as u8;
+                                if pat != p0 {
+                                    need_mask = true;
+                                }
+                            } else {
+                                need_mask = true;
+                            }
+                            prev_pat = pat;
+                        }
+                    }
+                }
+                let (dp0, cphb0) = resolve(p0);
+                let (dbin0, dq0) = bin_of(dp0);
+                if n_trans == 0 {
+                    blocks[j] = BlockTarget::uniform(cphb0[j], dp0, dbin0, dq0);
                 } else {
-                    let (dbin1, dq1) = bin_of(dphs[2 * j + 1]);
-                    blocks[j] = BlockTarget::split(
-                        phs[2 * j],
-                        dphs[2 * j],
-                        dbin0,
-                        dq0,
-                        phs[2 * j + 1],
-                        dphs[2 * j + 1],
-                        dbin1,
-                        dq1,
-                    );
+                    let p1 = p1_opt.unwrap();
+                    let (dp1, cphb1) = resolve(p1);
+                    let (dbin1, dq1) = bin_of(dp1);
+                    if n_trans == 1 {
+                        blocks[j] = BlockTarget::split_at(
+                            cphb0[j],
+                            dp0,
+                            dbin0,
+                            dq0,
+                            s1_cb,
+                            0,
+                            cphb1[j] + dp1 * s1_cb as f64,
+                            dp1,
+                            dbin1,
+                            dq1,
+                        );
+                    } else if n_trans == 2 && !need_mask {
+                        blocks[j] = BlockTarget::split_at(
+                            cphb0[j],
+                            dp0,
+                            dbin0,
+                            dq0,
+                            s1_cb,
+                            s2_cb,
+                            cphb1[j] + dp1 * s1_cb as f64,
+                            dp1,
+                            dbin1,
+                            dq1,
+                        );
+                    } else {
+                        blocks[j] = BlockTarget::masked(cphb0[j], dp0, dbin0, dq0, mask, cphb1[j], dp1, dbin1, dq1);
+                    }
                 }
             }
             return FrameJob { frame_no: f, bis, blocks };

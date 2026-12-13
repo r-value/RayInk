@@ -99,8 +99,11 @@ def _resolve_args(a):
         a.block_group = art.DEFAULT_MONO_BLOCK_GROUP if getattr(a, "mono", False) else 4
     if hasattr(a, "color_blocks") and a.color_blocks is None:
         a.color_blocks = 1 if (getattr(a, "mono", False) or getattr(a, "sub_blocks", 1) > 1) else 0
-    if getattr(a, "sub_blocks", 1) > 1 and getattr(a, "color_blocks", 0) != 1:
-        raise SystemExit("--sub-blocks 2 requires --color-blocks 1")
+    sub_blocks = int(getattr(a, "sub_blocks", 1))
+    if not (1 <= sub_blocks <= WOBBLE_CBS):
+        raise SystemExit("--sub-blocks must be in 1..%d" % WOBBLE_CBS)
+    if sub_blocks > 1 and getattr(a, "color_blocks", 0) != 1:
+        raise SystemExit("--sub-blocks > 1 requires --color-blocks 1")
     if hasattr(a, "cell_um") and a.cell_um is None:
         if getattr(a, "binary", False):
             a.cell_um = 0.0
@@ -399,7 +402,7 @@ def cmd_generate(a):
     if a.fast and a.gpu:
         raise SystemExit("--fast is a CPU-only mode; for GPU acceleration use --gpu (optionally with --gpu-bis-suffix)")
     if a.sub_blocks > 1 and a.gpu:
-        raise SystemExit("--sub-blocks 2 is a CPU-only mode; use --fast for accelerated CPU generation")
+        raise SystemExit("--sub-blocks > 1 is a CPU-only mode; use --fast for accelerated CPU generation")
     finish_mode = "parallel" if (a.fast and a.finish_mode == "auto") else a.finish_mode
     batch_clusters = 1024 if (a.fast and a.batch_clusters == 0) else a.batch_clusters
     geo, lba0, user = disc_setup(a)
@@ -763,9 +766,9 @@ def add_artwork_args(p):
     p.add_argument("--color-blocks", type=int, default=None,
                    help="DC blocks (5.14 um each) per colour/brightness cell along the track; 0 = whole frame (144 um), "
                         "1 = 5.14 um (default for --mono), 4 = ~20.6 um")
-    p.add_argument("--sub-blocks", type=int, choices=[1, 2], default=1,
-                   help="sub-divisions per DC block along the track: 1 = 5.14 um (default), "
-                        "2 = 2.57 um half-DC-block extreme mode (CPU only, requires --color-blocks 1)")
+    p.add_argument("--sub-blocks", type=int, default=1,
+                   help="sub-divisions per DC block along the track (1..69): 1 = 5.14 um (default), "
+                        "2 = 2.57 um half-block, 23 = 0.22 um exact 17PP word edge (CPU only, requires --color-blocks 1)")
     bin_g = p.add_argument_group("monochrome binary options (extreme resolution)")
     bin_g.add_argument("--binary", action="store_true",
                        help="extreme-resolution 1-bit binary mode (implies --mono, --cell-um 0, --color-blocks 1, nearest-neighbour lookup)")

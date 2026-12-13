@@ -32,7 +32,7 @@ def fast_lock(g_m=3, snapped=True):
         bis_suffix=True,
         bis_phi_bins=128 if snapped else 16,
         super_block=True,
-        split_phi_bins=16,
+        split_phi_bins=8,
     )
 
 

@@ -608,7 +608,7 @@ def mono_bands(
     idx_opts = dict(palette=pal_main)
     b_opts_u8 = dict(palette=pal_main, color_blocks=1, repeat=12)
     b_opts_fs = dict(palette=pal_main, color_blocks=1, repeat=12)
-    c_opts = dict(palette=pal_main, color_blocks=1, sub_blocks=2, repeat=12)
+    c_opts = dict(palette=pal_main, color_blocks=1, sub_blocks=23, repeat=12)
 
     pre_c = [
         ("I", "index 1", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),

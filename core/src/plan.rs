@@ -72,11 +72,17 @@ pub struct BlockTarget {
     /// quantised phase advance per channel bit (memoisation) and its reconstruction
     pub dbin: i32,
     pub dq: f64,
-    /// true when the second half of the DC block [HALF_BLOCK_CBS..BLOCK_CBS) has a different pattern
+    /// true when the DC block switches patterns internally
     pub split: bool,
-    /// phase (cycles) at channel bit HALF_BLOCK_CBS inside the block (used when `split == true`)
+    /// first transition channel bit in 1..BLOCK_CBS (0 when uniform or bitmask mode)
+    pub split_cb: u8,
+    /// second transition channel bit in (split_cb + 1)..BLOCK_CBS for 3-segment A|B|A blocks (0 otherwise)
+    pub split_cb2: u8,
+    /// when `split && split_cb == 0`, bit k (0..69) selects pattern 2 vs pattern 1
+    pub mask: u128,
+    /// phase (cycles) at `split_cb` (when `split_cb > 0`) or channel bit 0 of pattern 2 (when `mask` mode)
     pub phase_b2: f64,
-    /// phase advance per channel bit for the second half (used when `split == true`)
+    /// phase advance per channel bit for the second pattern (used when `split == true`)
     pub dphase2: f64,
     pub dbin2: i32,
     pub dq2: f64,
@@ -85,7 +91,51 @@ pub struct BlockTarget {
 impl BlockTarget {
     #[inline]
     pub fn uniform(phase_b: f64, dphase: f64, dbin: i32, dq: f64) -> Self {
-        Self { phase_b, dphase, dbin, dq, split: false, phase_b2: 0.0, dphase2: 0.0, dbin2: 0, dq2: 0.0 }
+        Self {
+            phase_b,
+            dphase,
+            dbin,
+            dq,
+            split: false,
+            split_cb: 0,
+            split_cb2: 0,
+            mask: 0,
+            phase_b2: 0.0,
+            dphase2: 0.0,
+            dbin2: 0,
+            dq2: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn split_at(
+        phase_b: f64,
+        dphase: f64,
+        dbin: i32,
+        dq: f64,
+        split_cb: u8,
+        split_cb2: u8,
+        phase_b2: f64,
+        dphase2: f64,
+        dbin2: i32,
+        dq2: f64,
+    ) -> Self {
+        debug_assert!(split_cb > 0 && (split_cb as usize) < BLOCK_CBS);
+        debug_assert!(split_cb2 == 0 || (split_cb2 > split_cb && (split_cb2 as usize) < BLOCK_CBS));
+        Self {
+            phase_b,
+            dphase,
+            dbin,
+            dq,
+            split: true,
+            split_cb,
+            split_cb2,
+            mask: 0,
+            phase_b2,
+            dphase2,
+            dbin2,
+            dq2,
+        }
     }
 
     #[inline]
@@ -99,7 +149,35 @@ impl BlockTarget {
         dbin2: i32,
         dq2: f64,
     ) -> Self {
-        Self { phase_b, dphase, dbin, dq, split: true, phase_b2, dphase2, dbin2, dq2 }
+        Self::split_at(phase_b, dphase, dbin, dq, HALF_BLOCK_CBS as u8, 0, phase_b2, dphase2, dbin2, dq2)
+    }
+
+    #[inline]
+    pub fn masked(
+        phase_b: f64,
+        dphase: f64,
+        dbin: i32,
+        dq: f64,
+        mask: u128,
+        phase_b2: f64,
+        dphase2: f64,
+        dbin2: i32,
+        dq2: f64,
+    ) -> Self {
+        Self {
+            phase_b,
+            dphase,
+            dbin,
+            dq,
+            split: true,
+            split_cb: 0,
+            split_cb2: 0,
+            mask,
+            phase_b2,
+            dphase2,
+            dbin2,
+            dq2,
+        }
     }
 }
 
@@ -294,13 +372,14 @@ struct SplitMemoKey {
     dbin1: i32,
     phi0: u8,
     phi1: u8,
+    mask6: u8,
     kind: u8,
     sig: i8,
     lp_sig: u32,
     start: u32,
 }
 
-const MAX_SHARED_SPLIT_PER_SHARD: usize = 8192;
+const MAX_SHARED_SPLIT_PER_SHARD: usize = 16384;
 type SplitMemoMap = HashMap<SplitMemoKey, Arc<[Trans]>, BuildHasherDefault<FastHasher>>;
 type SplitMemoShard = RwLock<SplitMemoMap>;
 
@@ -478,17 +557,72 @@ fn fill_cbuf(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp: f64) {
 }
 
 #[inline]
-fn fill_cbuf_split(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp0: f64, p1: f64, dp1: f64) {
-    fill_cbuf_slice(&mut cbuf[..HALF_BLOCK_CBS], p0, dp0);
-    fill_cbuf_slice(&mut cbuf[HALF_BLOCK_CBS..], p1, dp1);
+fn fill_cbuf_split_at(
+    cbuf: &mut [f32; BLOCK_CBS],
+    p0: f64,
+    dp0: f64,
+    s1: usize,
+    s2: usize,
+    p1: f64,
+    dp1: f64,
+) {
+    if s2 == 0 {
+        fill_cbuf_slice(&mut cbuf[..s1], p0, dp0);
+        fill_cbuf_slice(&mut cbuf[s1..], p1, dp1);
+    } else {
+        fill_cbuf_slice(&mut cbuf[..s1], p0, dp0);
+        fill_cbuf_slice(&mut cbuf[s1..s2], p1, dp1);
+        fill_cbuf_slice(&mut cbuf[s2..], p0 + dp0 * s2 as f64, dp0);
+    }
+}
+
+const SPLIT_SLOTS: [(usize, usize); 6] = [(0, 11), (11, 23), (23, 34), (34, 46), (46, 57), (57, 69)];
+
+#[inline]
+fn fill_cbuf_mask6(
+    cbuf: &mut [f32; BLOCK_CBS],
+    p0: f64,
+    dp0: f64,
+    p1: f64,
+    dp1: f64,
+    mask6: u8,
+) {
+    fill_cbuf(cbuf, p0, dp0);
+    if mask6 == 0 {
+        return;
+    }
+    let mut c1 = [0f32; BLOCK_CBS];
+    fill_cbuf(&mut c1, p1, dp1);
+    for (k, &(a, b)) in SPLIT_SLOTS.iter().enumerate() {
+        if ((mask6 >> k) & 1) != 0 {
+            cbuf[a..b].copy_from_slice(&c1[a..b]);
+        }
+    }
 }
 
 #[inline]
 fn fill_cbuf_target(cbuf: &mut [f32; BLOCK_CBS], bt: &BlockTarget) {
-    if bt.split {
-        fill_cbuf_split(cbuf, bt.phase_b, bt.dphase, bt.phase_b2, bt.dphase2);
+    if !bt.split {
+        fill_cbuf(cbuf, bt.phase_b, bt.dphase);
+    } else if bt.split_cb > 0 {
+        fill_cbuf_split_at(
+            cbuf,
+            bt.phase_b,
+            bt.dphase,
+            bt.split_cb as usize,
+            bt.split_cb2 as usize,
+            bt.phase_b2,
+            bt.dphase2,
+        );
     } else {
         fill_cbuf(cbuf, bt.phase_b, bt.dphase);
+        let mut c1 = [0f32; BLOCK_CBS];
+        fill_cbuf(&mut c1, bt.phase_b2, bt.dphase2);
+        for k in 0..BLOCK_CBS {
+            if ((bt.mask >> k) & 1) != 0 {
+                cbuf[k] = c1[k];
+            }
+        }
     }
 }
 
@@ -1420,10 +1554,53 @@ impl Planner {
                         }
                     }
                 } else if split_memoizable {
+                    let p_a0 = bt.phase_b;
+                    let (p_b0, mut raw_mask6) = if bt.split_cb > 0 {
+                        let pb0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
+                        let s1 = bt.split_cb as usize;
+                        let s2 = if bt.split_cb2 == 0 {
+                            BLOCK_CBS
+                        } else {
+                            bt.split_cb2 as usize
+                        };
+                        let mut m6 = 0u8;
+                        for (k, &(a, b)) in SPLIT_SLOTS.iter().enumerate() {
+                            if b.min(s2).saturating_sub(a.max(s1)) * 2 >= (b - a) {
+                                m6 |= 1u8 << k;
+                            }
+                        }
+                        (pb0, m6)
+                    } else {
+                        let mut m6 = 0u8;
+                        for (k, &(a, b)) in SPLIT_SLOTS.iter().enumerate() {
+                            let slot_bits = ((1u128 << (b - a)) - 1) << a;
+                            if (bt.mask & slot_bits).count_ones() as usize * 2 >= (b - a) {
+                                m6 |= 1u8 << k;
+                            }
+                        }
+                        (bt.phase_b2, m6)
+                    };
+                    if j == 0 {
+                        let b2 = (raw_mask6 >> 2) & 1;
+                        raw_mask6 = (raw_mask6 & 0b111100) | (if b2 != 0 { 0b11 } else { 0 });
+                    }
+                    let (dbin0, dq0, p0_eff, mut dbin1, mut dq1, p1_eff, mask6) = if (raw_mask6 & 1) != 0 {
+                        (bt.dbin2, bt.dq2, p_b0, bt.dbin, bt.dq, p_a0, (!raw_mask6) & 0x3F)
+                    } else {
+                        (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, raw_mask6)
+                    };
+                    if mask6 == 0 {
+                        dbin1 = 0;
+                        dq1 = 0.0;
+                    }
                     let nphi_s = lp.split_phi_bins.min(255);
                     let nphi_f = nphi_s as f64;
-                    let phi0 = ((phase_b.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8;
-                    let phi1 = ((bt.phase_b2.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8;
+                    let phi0 = ((p0_eff.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8;
+                    let phi1 = if mask6 == 0 {
+                        0u8
+                    } else {
+                        ((p1_eff.rem_euclid(1.0) * nphi_f).round() as u32 % nphi_s) as u8
+                    };
                     let kind: u8 = if j == 0 {
                         1 + SYNC_ORDER[job.frame_no % FRAMES_PER_AU]
                     } else if bis_here {
@@ -1434,14 +1611,19 @@ impl Planner {
                         0
                     };
                     let mut have_c = false;
-                    let sh_idx =
-                        shard_of_block(bt.dbin ^ bt.dbin2, ((phi0 as u16) << 8) | (phi1 as u16), kind, sig as i8);
+                    let sh_idx = shard_of_block(
+                        dbin0 ^ dbin1 ^ ((mask6 as i32) << 16),
+                        ((phi0 as u16) << 8) | (phi1 as u16),
+                        kind,
+                        sig as i8,
+                    );
                     for (idx, n) in cur.iter().enumerate() {
                         let skey = SplitMemoKey {
-                            dbin0: bt.dbin,
-                            dbin1: bt.dbin2,
+                            dbin0,
+                            dbin1,
                             phi0,
                             phi1,
+                            mask6,
                             kind,
                             sig: sig as i8,
                             lp_sig,
@@ -1470,7 +1652,14 @@ impl Planner {
                             drop(g);
                             count(&prof::N_MEMO_MISS);
                             if !have_c {
-                                fill_cbuf_split(&mut cbuf, phi0 as f64 / nphi_f, bt.dq, phi1 as f64 / nphi_f, bt.dq2);
+                                fill_cbuf_mask6(
+                                    &mut cbuf,
+                                    phi0 as f64 / nphi_f,
+                                    dq0,
+                                    phi1 as f64 / nphi_f,
+                                    dq1,
+                                    mask6,
+                                );
                                 have_c = true;
                             }
                             let t: Arc<[Trans]> =
@@ -1489,7 +1678,14 @@ impl Planner {
                         } else {
                             count(&prof::N_MEMO_MISS);
                             if !have_c {
-                                fill_cbuf_split(&mut cbuf, phi0 as f64 / nphi_f, bt.dq, phi1 as f64 / nphi_f, bt.dq2);
+                                fill_cbuf_mask6(
+                                    &mut cbuf,
+                                    phi0 as f64 / nphi_f,
+                                    dq0,
+                                    phi1 as f64 / nphi_f,
+                                    dq1,
+                                    mask6,
+                                );
                                 have_c = true;
                             }
                             let t: Arc<[Trans]> =
@@ -2045,5 +2241,72 @@ mod tests {
         assert_eq!(out_fast.dc430_mask, dc_last_ref);
         assert_eq!(out_fast.nonrobust, out_ref.nonrobust);
         assert!((out_fast.score - out_ref.score).abs() < 1e-4);
+    }
+
+    #[test]
+    fn split_at_and_masked_block_targets() {
+        let dp0 = 1.0 / 12.416;
+        let dp1 = 1.0 / 7.0;
+        let (dbin0, dq0) = phase_bin(dp0);
+        let (dbin1, dq1) = phase_bin(dp1);
+        let p0 = 0.2;
+        let p1 = 0.6;
+
+        // 1) 2-segment split_at
+        let mut c2 = [0f32; BLOCK_CBS];
+        let bt2 = BlockTarget::split_at(p0, dp0, dbin0, dq0, 15, 0, p1 + dp1 * 15.0, dp1, dbin1, dq1);
+        fill_cbuf_target(&mut c2, &bt2);
+        let mut ref0 = [0f32; BLOCK_CBS];
+        let mut ref1 = [0f32; BLOCK_CBS];
+        fill_cbuf(&mut ref0, p0, dp0);
+        fill_cbuf(&mut ref1, p1, dp1);
+        assert_eq!(c2[..15], ref0[..15]);
+        assert!((0..BLOCK_CBS - 15).all(|k| (c2[15 + k] - ref1[15 + k]).abs() < 1e-5));
+
+        // 2) 3-segment A|B|A split_at
+        let mut c3 = [0f32; BLOCK_CBS];
+        let bt3 = BlockTarget::split_at(p0, dp0, dbin0, dq0, 12, 45, p1 + dp1 * 12.0, dp1, dbin1, dq1);
+        fill_cbuf_target(&mut c3, &bt3);
+        assert_eq!(c3[..12], ref0[..12]);
+        assert!((12..45).all(|k| (c3[k] - ref1[k]).abs() < 1e-5));
+        assert!((45..BLOCK_CBS).all(|k| (c3[k] - ref0[k]).abs() < 1e-5));
+
+        // 3) masked bitmask target (A|B|A|B)
+        let mask: u128 = (((1u128 << 15) - 1) << 12) | (((1u128 << 12) - 1) << 45);
+        let mut cm = [0f32; BLOCK_CBS];
+        let btm = BlockTarget::masked(p0, dp0, dbin0, dq0, mask, p1, dp1, dbin1, dq1);
+        fill_cbuf_target(&mut cm, &btm);
+        for k in 0..BLOCK_CBS {
+            let exp = if ((mask >> k) & 1) != 0 { ref1[k] } else { ref0[k] };
+            assert!((cm[k] - exp).abs() < 1e-6);
+        }
+
+        // 4) Planner::plan_range succeeds on all three target types (exact and split_phi_bins=16)
+        let canon = BState { prev: 1, level: 1, a: 1, fl: 0, rds: -4, m2: -6 };
+        let mut blocks = [BlockTarget::uniform(p0, dp0, dbin0, dq0); DC_PER_FRAME];
+        blocks[1] = bt2;
+        blocks[2] = bt3;
+        blocks[3] = btm;
+        let jobs = [FrameJob { frame_no: 1, bis: [0, 0, 0], blocks }];
+        for sbins in [0u32, 16u32] {
+            let lp = LockParams { keep: 4, tkeep: 4, beam: 3.0, split_phi_bins: sbins, ..Default::default() };
+            let mut pl = Planner::new(lp);
+            let out = pl.plan_range(&jobs, canon, None, 0, false, 0, DC_PER_FRAME).unwrap();
+            assert_eq!(out.frames.len(), 1);
+        }
+
+        // 5) fill_cbuf_mask6 matches 3-segment split_at and slot-aligned 4-segment masked
+        let mut cm3 = [0f32; BLOCK_CBS];
+        let mut cs3 = [0f32; BLOCK_CBS];
+        fill_cbuf_mask6(&mut cm3, p0, dp0, p1, dp1, 0b001110);
+        fill_cbuf_split_at(&mut cs3, p0, dp0, 11, 46, p1 + dp1 * 11.0, dp1);
+        assert!((0..BLOCK_CBS).all(|k| (cm3[k] - cs3[k]).abs() < 1e-5));
+
+        let mask4: u128 = (((1u128 << 12) - 1) << 11) | (((1u128 << 12) - 1) << 34) | (((1u128 << 12) - 1) << 57);
+        let mut cm4 = [0f32; BLOCK_CBS];
+        let mut ct4 = [0f32; BLOCK_CBS];
+        fill_cbuf_mask6(&mut cm4, p0, dp0, p1, dp1, 0b101010);
+        fill_cbuf_target(&mut ct4, &BlockTarget::masked(p0, dp0, dbin0, dq0, mask4, p1, dp1, dbin1, dq1));
+        assert!((0..BLOCK_CBS).all(|k| (cm4[k] - ct4[k]).abs() < 1e-6));
     }
 }
