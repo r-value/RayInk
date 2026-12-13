@@ -184,6 +184,14 @@ def test_mono_card_plan_and_miniature_build(tmp_path):
         c_bands = [b for b in plan if b["section"] == "C"]
         c_in, c_out = c_bands[0]["r_in_mm"], c_bands[-1]["r_out_mm"]
         assert not preview.dark_arc_radii(geo, c_in - 0.15, c_out + 0.15), (media, c_in, c_out)
+        # Every sensitive band in Sections A, B, C must avoid both kc and (k+0.5)c dark-arc zones
+        for b in plan:
+            if b["section"] in ("A", "B", "C") and b["content"] != ["pattern", 1]:
+                ov = preview.dark_arc_zones(
+                    geo, b["r_in_mm"] + 0.02, b["r_out_mm"] - 0.02,
+                    int_half_mm=1.20, half_half_mm=0.50,
+                )
+                assert not ov, (media, b["name"], b["r_in_mm"], b["r_out_mm"], ov)
 
         info = dict(bands=plan, palette=art.mono_patterns_for(art.DEFAULT_K), K=art.DEFAULT_K, geometry=geo)
         assert card.table(info).count("\n") == len(plan) + 1

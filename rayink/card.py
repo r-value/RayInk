@@ -600,9 +600,9 @@ def mono_bands(
 ):
     """Build the monochrome optical + resolution test card band list.
 
-    When `scale == 1.0` and `geo` is supplied, checks whether Section C overlaps any
-    integer-cluster parity dark arc (3c/4c/5c) and inserts a narrow dark guard band
-    before Section C when space permits.
+    When `scale == 1.0` and `geo` is supplied, avoids both integer (`kc`) and half-integer
+    (`(k+0.5)c`) cluster-parity dark-arc resonance zones across sensitive bands in
+    Sections A, B, and C by inserting dark guard bands whenever space permits.
     """
     pal_main = art.mono_patterns_for(K, wavelength, dark_period, cb_nm)
     idx_opts = dict(palette=pal_main)
@@ -618,12 +618,12 @@ def mono_bands(
          dict(palette=pal_main)),
         ("A", "L570, bg=2 (10.3 um)", 0.6, ("pattern", 0), MONO_DIV, {}, 2, MARK_STEP_TURNS,
          dict(palette=art.mono_patterns_for(K, 570.0, dark_period, cb_nm))),
-        ("A", "K dark 7.0 cb (%d nm)" % round(K * 7.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 3, MARK_STEP_TURNS,
-         dict(palette=art.mono_patterns_for(K, wavelength, 7.0, cb_nm))),
-        ("A", "K dark 6.0 cb (%d nm)" % round(K * 6.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 4, MARK_STEP_TURNS,
-         dict(palette=art.mono_patterns_for(K, wavelength, 6.0, cb_nm))),
         ("A", "L%d, bg=1 (5.1 um)" % round(wavelength), 0.6, ("pattern", 0),
-         dict(mode="free", block_jitter=1.0, block_group=1), {}, 5, MARK_STEP_TURNS, dict(palette=pal_main)),
+         dict(mode="free", block_jitter=1.0, block_group=1), {}, 3, MARK_STEP_TURNS, dict(palette=pal_main)),
+        ("A", "K dark 7.0 cb (%d nm)" % round(K * 7.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 4, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, wavelength, 7.0, cb_nm))),
+        ("A", "K dark 6.0 cb (%d nm)" % round(K * 6.0 * cb_nm), 0.6, ("pattern", 1), MONO_DIV, {}, 5, MARK_STEP_TURNS,
+         dict(palette=art.mono_patterns_for(K, wavelength, 6.0, cb_nm))),
         ("A", "L%d, bg=4 (20.6 um)" % round(wavelength), 0.6, ("pattern", 0),
          dict(mode="free", block_jitter=1.0, block_group=4), {}, 6, MARK_STEP_TURNS, dict(palette=pal_main)),
         ("A", "L%d, bg=off (free)" % round(wavelength), 0.6, ("pattern", 0),
@@ -637,31 +637,60 @@ def mono_bands(
         ("C", "scale + tangential bars (80..2.57 um)", 1.2, ("mono-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "radial fine rings (40..0.64 um)", 1.2, ("mono-rings",), MONO_DIV, {}, None, MARK_STEP_TURNS,
          dict(palette=pal_main, color_blocks=1, repeat=1)),
-        ("C", "angled 10-line sets (0..90 deg, 5 deg)", 1.5, ("mono-angle-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
-        ("C", "rotated checkerboards (0..45 deg, 5 deg)", 1.4, ("mono-angle-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
         ("C", "Siemens star + pos/neg microtext", 1.4, ("mono-star-text",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "rotated checkerboards (0..45 deg, 5 deg)", 1.4, ("mono-angle-checker",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
+        ("C", "angled 10-line sets (0..90 deg, 5 deg)", 1.5, ("mono-angle-bars",), MONO_DIV, {}, None, MARK_STEP_TURNS, c_opts),
     ]
     post_c = [
         ("I", "index 3", 0.5, ("index",), MONO_DIV, {}, None, MARK_STEP_TURNS, idx_opts),
     ]
 
+    all_bands = pre_c + sec_c + post_c
     if scale >= 0.99 and geo is not None and user_clusters is not None:
         sp = geometry.Spiral(geo)
         off = geometry.zone_offset(lba0_psn)
         r_start = max(r_in or float(sp.radius_of_cluster(off)), float(sp.radius_of_cluster(off)))
         r_limit = min(r_out or float(sp.radius_of_cluster(off + user_clusters)), float(sp.radius_of_cluster(off + user_clusters)))
-        r_c0 = r_start + sum(b[2] for b in pre_c)
-        w_c = sum(b[2] for b in sec_c)
-        w_post = sum(b[2] for b in post_c)
-        arcs = preview.dark_arc_radii(geo, r_c0 - 0.25, r_c0 + w_c + 0.25)
-        if arcs:
-            target_after = arcs[-1]["r_mm"] + 0.30
-            guard_w = target_after - r_c0
-            if guard_w > 0.05 and (r_c0 + guard_w + w_c + w_post) <= r_limit + 1e-6:
-                pre_c.append(("G", "dark arc guard (%dc)" % arcs[-1]["k"], guard_w, ("pattern", 1),
-                              MONO_DIV, {}, None, MARK_STEP_TURNS, dict(palette=pal_main)))
+        zones = preview.dark_arc_zones(geo, r_start, r_limit, int_half_mm=1.25, half_half_mm=0.55)
+        rem_after = [0.0] * len(all_bands)
+        acc = 0.0
+        for i in range(len(all_bands) - 1, -1, -1):
+            rem_after[i] = acc
+            acc += all_bands[i][2]
 
-    return pre_c + sec_c + post_c
+        def _is_sensitive(band):
+            return band[0] in ("A", "B", "C") and band[3] != ("pattern", 1)
+
+        out_bands = []
+        r_cur = r_start
+        for i, band in enumerate(all_bands):
+            w = band[2]
+            if _is_sensitive(band):
+                while True:
+                    hit = [z for z in zones if r_cur < z["r_hi"] - 1e-6 and r_cur + w > z["r_lo"] + 1e-6]
+                    if not hit:
+                        break
+                    z = min(hit, key=lambda item: item["r_hi"])
+                    guard_w = z["r_hi"] - r_cur
+                    if guard_w <= 0.05 or (r_cur + guard_w + w + rem_after[i]) > r_limit + 1e-6:
+                        break
+                    out_bands.append((
+                        "G",
+                        "dark arc guard (%s)" % z["label"],
+                        guard_w,
+                        ("pattern", 1),
+                        MONO_DIV,
+                        {},
+                        None,
+                        MARK_STEP_TURNS,
+                        dict(palette=pal_main),
+                    ))
+                    r_cur += guard_w
+            out_bands.append(band)
+            r_cur += w
+        return out_bands
+
+    return all_bands
 
 
 def layout(geo, lba0_psn, user_clusters, bands=None, r_in=None, r_out=None, min_last_mm=1.0, scale=1.0):

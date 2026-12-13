@@ -40,6 +40,35 @@ def dark_arc_radii(geo, r_in_mm, r_out_mm):
     return arcs
 
 
+def dark_arc_zones(geo, r_in_mm, r_out_mm, int_half_mm=1.25, half_half_mm=0.55):
+    """Exclusion zones `[r_lo, r_hi]` (mm) around integer (`kc`) and half-integer (`(k+0.5)c`)
+    cluster-parity resonances overlapping `[r_in_mm, r_out_mm]`."""
+    rub_mm = RUB_CBS * float(geo["cb_nm"]) * 1e-6
+    r_1c = rub_mm / (2.0 * np.pi)
+    zones = []
+    m = 2
+    while True:
+        k = 0.5 * m
+        is_int = (m % 2) == 0
+        half = float(int_half_mm if is_int else half_half_mm)
+        r_mm = k * r_1c
+        r_lo = r_mm - half
+        r_hi = r_mm + half
+        if r_lo > r_out_mm + 1e-9:
+            break
+        if r_hi >= r_in_mm - 1e-9:
+            zones.append(dict(
+                k=float(k),
+                kind="int" if is_int else "half",
+                label=("%dc" % (m // 2)) if is_int else ("%.1fc" % k),
+                r_mm=float(r_mm),
+                r_lo=float(r_lo),
+                r_hi=float(r_hi),
+            ))
+        m += 1
+    return zones
+
+
 def plan_layout(
     geo,
     lba0_psn,
