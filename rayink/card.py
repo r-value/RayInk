@@ -240,6 +240,27 @@ def cal_bands():
     return b
 
 
+def cal_bands_mono(K=art.DEFAULT_K, wavelength=art.DEFAULT_MONO_WAVELENGTH,
+                   dark_period=art.DEFAULT_DARK_PERIOD, cb_nm=CHANNEL_BIT_NM):
+    """[(section, name, width, content, phase, drive, mark, mark step)] of the 2-pattern
+    monochrome calibration chart: pure bright/dark, 25/50/75% density steps, and outer repeat."""
+    bright_nm = "L%d" % round(wavelength)
+    b = [("I", "index 1", 0.6, ("index",), MONO_DIV, {}, None, CAL_MARK_STEP)]
+    code = 0
+    for name, pat_idx in ((bright_nm, 0), ("dark (fog)", 1)):
+        code += 1
+        b.append(("P", "pure " + name, 0.8, ("pattern", pat_idx), MONO_DIV, {}, code, CAL_MARK_STEP))
+    for pct in (25, 50, 75):
+        code += 1
+        f = (pct / 100.0, 1.0 - pct / 100.0)
+        b.append(("D", "%s %d %%, dark %d %%" % (bright_nm, pct, 100 - pct), 0.5,
+                  ("area", f), MONO_DIV, {}, code, CAL_MARK_STEP))
+    b.append(("I", "index 2", 0.6, ("index",), MONO_DIV, {}, None, CAL_MARK_STEP))
+    for name, pat_idx in ((bright_nm, 0), ("dark (fog)", 1)):
+        b.append(("P2", "pure %s, outer repeat" % name, 0.8, ("pattern", pat_idx), MONO_DIV, {}, None, CAL_MARK_STEP))
+    return b
+
+
 def _index_map(n_pat=4):
     """dark ring with four spokes: R/G/B/W for 4-pattern, or bright spokes (0 deg wider) for 2-pattern mono"""
     if n_pat == 2:

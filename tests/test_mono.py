@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from rayink import art, card, geometry, optics, preview, runner
+from rayink import art, card, geometry, optics, preview, profile, runner
 from rayink.__main__ import main
 from rayink.ref.bdconst import CHANNEL_BIT_NM, CLUSTER_USER_BYTES
 
@@ -763,6 +763,187 @@ def test_exact_edge_subblock_23_end_to_end(tmp_path):
     with pytest.raises(SystemExit):
         main(["generate", "--image", str(src), "--out", str(tmp_path / "bad70.img"),
               "--binary", "--sub-blocks", "70"])
+
+
+def test_mono_compact_formats_and_no_bloat(tmp_path):
+    geo = runner.NOMINAL_GEOMETRY
+    pal = art.mono_patterns_for(art.DEFAULT_K, 555.0, art.DEFAULT_DARK_PERIOD, CHANNEL_BIT_NM)
+    phase = dict(zone_um=50.0, mode="free", block_jitter=1.0, block_group=2, seed=3)
+    cal = preview.fast_calibrate_palette(pal, art.DEFAULT_K, CHANNEL_BIT_NM, phase=phase)
+    mixer = art.mixer_from_calibration(cal)
+    r0 = art.radius_of_cluster(geo, 0)
+    r1 = r0 + 0.05
+
+    # 1) Native 1-bit inputs (w % 8 == 0 and w % 8 != 0) keep mode "1" and pack identically to pack_bits
+    for idx, (w, h) in enumerate(((64, 32), (65, 33))):
+        bits = ((np.arange(h)[:, None] * 3 + np.arange(w)[None, :]) % 5) < 2
+        im1 = Image.fromarray(bits)
+        assert im1.mode == "1"
+        for inv in (False, True):
+            out = str(tmp_path / f"b1_{idx}_{int(inv)}.img")
+            job, (jw, jh), im_used = art.make_cartesian_job(
+                out, im1, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+                color_blocks=1, phase=phase, binary=True, invert=inv,
+            )
+            assert (jw, jh) == (w, h)
+            assert im_used.mode == "1"
+            expected_bits = ~bits if inv else bits
+            with open(job["map"]["path"], "rb") as f:
+                assert f.read() == art.pack_bits(expected_bits)
+            samp = art.sample_image(im_used, 16, 32, r0, r1, nearest=True, mono=True)
+            assert samp.shape == (16, 32) and samp.dtype == np.float64
+            assert set(np.unique(samp)).issubset({0.0, 1.0})
+
+    # 2) Grayscale "L" input under threshold / otsu / floyd-steinberg stays compact ("1" im_used)
+    grad = np.tile(np.linspace(0, 255, 67, dtype=np.uint8), (31, 1))
+    im_l = Image.fromarray(grad, mode="L")
+    for method in ("threshold", "otsu", "floyd-steinberg"):
+        for inv in (False, True):
+            out = str(tmp_path / f"bin_{method}_{int(inv)}.img")
+            job, _, im_used = art.make_cartesian_job(
+                out, im_l, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+                color_blocks=1, phase=phase, binary=True, binary_method=method, threshold=120, invert=inv,
+            )
+            assert im_used.mode == "1"
+            exp = art.binarize_image(im_l, method=method, threshold=120, invert=inv)
+            with open(job["map"]["path"], "rb") as f:
+                assert f.read() == art.pack_bits(exp)
+
+    # 3) Non-binary mono mode ("1", "L", "LA", "RGB") never returns "RGB" im_used and matches reference weights
+    im_1 = Image.fromarray((((np.arange(30)[:, None] + np.arange(35)[None, :]) % 2) == 0))
+    job_m1, _, im_m1 = art.make_cartesian_job(
+        str(tmp_path / "m1.img"), im_1, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+        color_blocks=1, phase=phase, invert=True,
+    )
+    assert im_m1.mode == "1"
+    assert os.path.getsize(job_m1["map"]["path"]) == 35 * 30
+
+    job_ml, _, im_ml = art.make_cartesian_job(
+        str(tmp_path / "ml.img"), im_l, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+        color_blocks=1, phase=phase, invert=True,
+    )
+    assert im_ml.mode == "L"
+    expected_u8 = np.clip(np.floor(mixer.fractions((255 - grad) / 255.0)[..., 0] * 255.0 + 0.5), 0, 255).astype(np.uint8)
+    assert np.fromfile(job_ml["map"]["path"], dtype=np.uint8).reshape(31, 67).tolist() == expected_u8.tolist()
+
+    la_arr = np.dstack([grad, np.full_like(grad, 255)])
+    im_la = Image.fromarray(la_arr, mode="LA")
+    job_mla, _, im_mla = art.make_cartesian_job(
+        str(tmp_path / "mla.img"), im_la, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+        color_blocks=1, phase=phase,
+    )
+    assert im_mla.mode == "L"
+    assert os.path.getsize(job_mla["map"]["path"]) == 67 * 31
+
+    rgb_arr = np.zeros((32, 48, 3), dtype=np.uint8)
+    rgb_arr[:, :24] = (220, 60, 40)
+    rgb_arr[:, 24:] = (40, 180, 90)
+    im_rgb = Image.fromarray(rgb_arr, mode="RGB")
+    job_mrgb, _, im_mrgb = art.make_cartesian_job(
+        str(tmp_path / "mrgb.img"), im_rgb, mixer, pal, geo, r0, r1, clusters=4, cell_um=0.0,
+        color_blocks=1, phase=phase, invert=True,
+    )
+    assert im_mrgb.mode == "L"
+    exp_rgb_u8 = np.clip(np.floor(mixer.fractions((255 - rgb_arr) / 255.0)[..., 0] * 255.0 + 0.5), 0, 255).astype(np.uint8)
+    assert np.array_equal(np.fromfile(job_mrgb["map"]["path"], dtype=np.uint8).reshape(32, 48), exp_rgb_u8)
+
+    # 4) Preview Cartesian sampling matches for "1" / "L" / "RGB" and 1x1 edge case
+    rgb_b, _act_b, cov_b = preview.sample_disc_cartesian(
+        im_l, 80, 24.0, 55.0, cell_um=0.0, mono=True, binary=True, binary_method="otsu", invert=True,
+    )
+    assert cov_b.any() and set(np.unique(rgb_b[cov_b])).issubset({0.0, 1.0})
+    im_1px = Image.fromarray(np.array([[200]], dtype=np.uint8), mode="L")
+    rgb_1px, _, cov_1px = preview.sample_disc_cartesian(im_1px, 64, 24.0, 55.0, r_fit=55.0, cell_um=0.0, mono=True)
+    assert cov_1px.any()
+
+
+def test_cli_mono_end_to_end_image_and_testcard(tmp_path):
+    # 1) Colour RGB image -> --mono generate & verify (2D float32 .target.npy, grayscale polar PNGs)
+    src = tmp_path / "color.png"
+    arr = np.zeros((128, 128, 3), dtype=np.uint8)
+    arr[:64, :64] = (230, 60, 40)
+    arr[:64, 64:] = (40, 200, 70)
+    arr[64:, :64] = (30, 80, 220)
+    arr[64:, 64:] = (220, 220, 220)
+    Image.fromarray(arr).save(src)
+
+    out_mono = tmp_path / "mono_art.img"
+    main(["generate", "--image", str(src), "--out", str(out_mono), "--mono", "--clusters", "8", "--fast"])
+    tgt_m = np.load(str(out_mono) + ".target.npy")
+    assert tgt_m.ndim == 2 and tgt_m.dtype == np.float32
+    main(["verify", "--job", str(out_mono) + ".job.json", "--clusters", "8", "--variants-every", "4"])
+    ver_m = json.loads((tmp_path / "mono_art.img.verify.json").read_text(encoding="utf-8"))
+    assert ver_m["chain_breaks"] == 0 and ver_m["err_vs_target"] < 0.25
+    for suf in (".preview_polar.png", ".expected_polar.png", ".target_polar.png"):
+        with Image.open(str(out_mono) + suf) as im:
+            assert im.mode == "L"
+
+    # 2) --binary image -> 2D bool .target.npy (12x smaller than 3D float32)
+    out_bin = tmp_path / "bin_art2.img"
+    main(["generate", "--image", str(src), "--out", str(out_bin), "--binary", "--binary-method", "otsu",
+          "--clusters", "8", "--fast"])
+    tgt_b = np.load(str(out_bin) + ".target.npy")
+    assert tgt_b.ndim == 2 and tgt_b.dtype == bool
+    main(["verify", "--job", str(out_bin) + ".job.json", "--clusters", "8", "--variants-every", "4"])
+    ver_b = json.loads((tmp_path / "bin_art2.img.verify.json").read_text(encoding="utf-8"))
+    assert ver_b["chain_breaks"] == 0
+
+    # 3) --mono --testcard --invert & --binary --testcard (polar-bit)
+    out_tc_m = tmp_path / "tc_mono.img"
+    main(["generate", "--testcard", "--out", str(out_tc_m), "--mono", "--invert",
+          "--r-in", "24.0", "--r-out", "24.2", "--clusters", "8", "--fast"])
+    tgt_tcm = np.load(str(out_tc_m) + ".target.npy")
+    assert tgt_tcm.ndim == 2 and tgt_tcm.dtype == np.float32
+    main(["verify", "--job", str(out_tc_m) + ".job.json", "--clusters", "8", "--variants-every", "4"])
+
+    out_tc_b = tmp_path / "tc_bin.img"
+    main(["generate", "--testcard", "--out", str(out_tc_b), "--binary",
+          "--r-in", "24.0", "--r-out", "24.2", "--clusters", "8", "--fast"])
+    job_tcb = json.loads((tmp_path / "tc_bin.img.job.json").read_text(encoding="utf-8"))
+    assert job_tcb["map"]["kind"] == "polar-bit"
+    tgt_tcb = np.load(str(out_tc_b) + ".target.npy")
+    assert tgt_tcb.ndim == 2 and tgt_tcb.dtype == bool
+    main(["verify", "--job", str(out_tc_b) + ".job.json", "--clusters", "8", "--variants-every", "4"])
+
+    # 4) Preview --testcard --mono / --binary
+    main(["preview", "--testcard", "--out", str(tmp_path / "prev_tcb.png"), "--binary",
+          "--binary-method", "floyd-steinberg", "--fast-palette", "--size", "160"])
+    assert (tmp_path / "prev_tcb.png").exists()
+
+
+def test_mono_card_calchart_and_profile(tmp_path):
+    # 1) card --mono --layout-only uses mono_bands
+    mcard = tmp_path / "mcard.img"
+    main(["card", "--mono", "--layout-only", "--out", str(mcard)])
+    md_text = (tmp_path / "mcard.img.card.md").read_text(encoding="utf-8")
+    assert "L555" in md_text and (tmp_path / "mcard.img.legend.png").exists()
+
+    # 2) calchart --mono --layout-only + profile fit/save/load + preview --profile --mono
+    mcal = tmp_path / "mcal.img"
+    main(["calchart", "--mono", "--layout-only", "--out", str(mcal)])
+    assert (tmp_path / "mcal.img.legend.png").exists()
+
+    geo = runner.NOMINAL_GEOMETRY
+    bands = card.cal_bands_mono()
+    plan = card.layout(geo, 0x120000, geometry.MEDIA["bd-re"]["clusters"], bands)
+    names, areas = profile.areas_of(plan)
+    assert len(names) == 5 and areas.shape == (5, 2)
+    P0 = np.array([[0.30, 0.45, 0.05], [0.006, 0.008, 0.007]])
+    xyz = areas @ P0
+    P_fit, err = profile.fit_primaries(xyz, areas)
+    assert P_fit.shape == (2, 3) and np.allclose(P_fit, P0, atol=1e-9) and np.abs(err).max() < 1e-9
+
+    prof_path = tmp_path / "mono_prof.json"
+    profile.save_profile(str(prof_path), P_fit, "planck:6500", art.DEFAULT_K, media="bd-re")
+    P_loaded, _ = profile.load_profile(str(prof_path))
+    assert P_loaded.shape == (2, 3) and np.allclose(P_loaded, P0)
+
+    rep_p = tmp_path / "prof_prev.json"
+    main(["preview", "--testcard", "--mono", "--profile", str(prof_path),
+          "--out", str(tmp_path / "prof_prev.png"), "--size", "160", "--report", str(rep_p)])
+    rep = json.loads(rep_p.read_text(encoding="utf-8"))
+    assert rep["palette_mode"] == "profile" and rep["mono"] is True
+
 
 
 

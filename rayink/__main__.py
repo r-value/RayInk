@@ -191,7 +191,10 @@ def _load_preview_palette(a, geo):
     if a.profile:
         P, prof = profile.load_profile(a.profile)
         light = prof.get("light", a.light)
-        mixer = optics.Mixer(P[:3], dark_xyz=P[3], light=light)
+        if len(P) == 2:
+            mixer = optics.MonoMixer(P[0], dark_xyz=P[1], light=light)
+        else:
+            mixer = optics.Mixer(P[:3], dark_xyz=P[3], light=light)
         K_eff = float(prof.get("K", a.K))
         cal = None
         return palette, phase, cal, mixer, light, K_eff, "profile"
@@ -250,6 +253,8 @@ def cmd_preview(a):
     else:
         target_rgb, active, covered = preview.sample_disc_testcard(
             source_kind, a.size, info["r_in_mm"], info["r_out_mm"], view_mm=a.view_mm,
+            mono=a.mono, binary=a.binary, binary_method=a.binary_method,
+            threshold=a.threshold, invert=a.invert,
         )
 
     data_ring_mm = (hybrid["data_r_in_mm"], hybrid["data_r_out_mm"]) if hybrid is not None else None
@@ -457,7 +462,8 @@ def cmd_generate(a):
         # lightweight polar target for `verify` comparison previews
         nr_t = min(max(int(np.ceil((r_out - r_in) / 0.1)), 64), 1024)
         nt_t = 1024
-        srgb = art.sample_image(im_used, nr_t, nt_t, r_in, r_out, r_fit, a.mirror, a.rotate, nearest=a.binary)
+        srgb = art.sample_image(im_used, nr_t, nt_t, r_in, r_out, r_fit, a.mirror, a.rotate,
+                                nearest=a.binary, mono=a.mono)
         eff_um = 2.0 * r_fit * 1000.0 / min(mw, mh)
         bytes_per_px = 0.125 if a.binary else (1.0 if a.mono else len(palette))
         sub_tag = (", sub_blocks=%d" % a.sub_blocks) if a.sub_blocks > 1 else ""
@@ -497,21 +503,46 @@ def cmd_generate(a):
         if 0 <= last < len(radii) - 1:
             fine[last + 1:] = fine[last]
         lin = optics.srgb_to_linear(fine).reshape(nr, ss, nt, ss, 3).mean(axis=(1, 3))
-        srgb = optics.linear_to_srgb(lin)
+        if a.mono:
+            y_lin = np.clip(lin @ optics.M_RGB2XYZ[1], 0.0, 1.0)
+            srgb = optics.linear_to_srgb(y_lin)
+        else:
+            srgb = optics.linear_to_srgb(lin)
         rr = g_in + (np.arange(nr) + 0.5) * cell
-        srgb[(rr < r_in) | (rr > r_out)] = 0.0
-        job = art.make_job(a.out, srgb, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
-                           strategy=strategy, link=a.link, first_cluster=first_cluster, threads=a.threads,
-                           gate_um=a.gate_um, phase=phase_model(a),
-                           color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
-                           finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
-                           sub_blocks=a.sub_blocks)
+        mask_in = (rr >= r_in) & (rr <= r_out)
+        if a.binary:
+            u8 = np.clip(np.floor(srgb * 255.0 + 0.5), 0, 255).astype(np.uint8)
+            bits = art.binarize_image(Image.fromarray(u8, mode="L"),
+                                      method=a.binary_method, threshold=a.threshold, invert=a.invert)
+            bits[~mask_in] = False
+            srgb = bits
+            job = art.make_job(a.out, bits, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
+                               strategy=strategy, link=a.link, first_cluster=first_cluster, threads=a.threads,
+                               gate_um=a.gate_um, phase=phase_model(a),
+                               color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
+                               finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
+                               sub_blocks=a.sub_blocks, binary=True)
+        else:
+            if a.mono and a.invert:
+                srgb = np.where(mask_in[:, None], 1.0 - srgb, 0.0)
+            else:
+                srgb[~mask_in] = 0.0
+            job = art.make_job(a.out, srgb, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
+                               strategy=strategy, link=a.link, first_cluster=first_cluster, threads=a.threads,
+                               gate_um=a.gate_um, phase=phase_model(a),
+                               color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
+                               finish_mode=finish_mode, finish_chain=a.finish_chain, batch_clusters=batch_clusters,
+                               sub_blocks=a.sub_blocks)
     meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um, mono=bool(a.mono), binary=bool(a.binary))
     if hybrid is not None:
         meta["hybrid"] = udf.public_plan_summary(hybrid)
     with open(a.out + ".meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
-    np.save(a.out + ".target.npy", srgb.astype(np.float32))
+    if a.binary:
+        target_arr = srgb if srgb.dtype == bool else (srgb >= 0.5)
+    else:
+        target_arr = srgb.astype(np.float32)
+    np.save(a.out + ".target.npy", target_arr)
     print("palette:")
     print_palette(cal, mixer, a.K)
     print("%s: LBA 0 = PSN 0x%06X at r = %.4f mm, user area %d clusters up to r = %.4f mm" % (a.media, lba0, r_first, user, r_last))
@@ -575,7 +606,7 @@ def cmd_card(a):
     palette = None
     if a.kind == "red":
         bands = card.red_bands(K=a.K, wavelengths=wl, runs=a.runs)
-    elif a.kind == "mono":
+    elif a.kind == "mono" or (a.mono and a.kind == "default"):
         palette = art.mono_patterns_for(a.K, a.mono_wavelength, a.dark_period, a.cb)
         bands = card.mono_bands(
             K=a.K, wavelength=a.mono_wavelength, dark_period=a.dark_period, cb_nm=a.cb,
@@ -593,15 +624,22 @@ def cmd_card(a):
 
 def cmd_calchart(a):
     from . import card
+    _resolve_args(a)
     geo, lba0, user = disc_setup(a)
     wl = tuple(float(x) for x in a.wavelengths.split(","))
     d = geometry.describe(geo, lba0, user)
     print("%s: LBA 0 = PSN 0x%06X at r = %.4f mm, user area %d clusters up to r = %.4f mm" % (a.media, lba0, d["r_lba0_mm"], user, d["r_end_mm"]))
+    if a.mono:
+        palette = art.mono_patterns_for(a.K, a.mono_wavelength, a.dark_period, a.cb)
+        bands = card.cal_bands_mono(K=a.K, wavelength=a.mono_wavelength, dark_period=a.dark_period, cb_nm=a.cb)
+    else:
+        palette = None
+        bands = card.cal_bands()
     info = card.build(a.out, geo, lba0, user, K=a.K, wavelengths=wl, dark_period=a.dark_period, light=a.light,
-                      lock=dict(g_m=a.gm, beam_in=5.0), workdir=a.workdir, bands=card.cal_bands(),
+                      lock=dict(g_m=a.gm, beam_in=5.0), workdir=a.workdir, bands=bands,
                       r_in=a.r_in or None, r_out=a.r_out or None, threads=a.threads, verify=not a.no_verify,
                       scale=a.scale, layout_only=a.layout_only, finish_mode=a.finish_mode,
-                      finish_chain=a.finish_chain, batch_clusters=a.batch_clusters)
+                      finish_chain=a.finish_chain, batch_clusters=a.batch_clusters, palette=palette)
     _card_finish(a, info)
 
 
@@ -654,11 +692,13 @@ def cmd_verify(a):
         st = runner.verify(job, variants_every=a.variants_every, acc=(acc_path, nr, nt, r_in, r_out))
     acc, n = runner.load_acc(acc_path, nr, nt, len(job["palette"]))
     rgb, area = art.preview_polar(acc, n, cal, mixer)
+    is_mono = getattr(mixer, "is_mono", False)
     size = a.size
     art.save_png(job["out"] + ".preview.png", art.polar_to_cartesian(rgb, r_in, r_out, size, a.view_mm))
-    art.save_png(job["out"] + ".preview_polar.png", rgb.transpose(1, 0, 2))
+    art.save_png(job["out"] + ".preview_polar.png", rgb[..., 0].T if is_mono else rgb.transpose(1, 0, 2))
     tgt = np.load(job["out"] + ".target.npy")
-    art.save_png(job["out"] + ".target.png", art.polar_to_cartesian(tgt, m["r_in_mm"], m["r_out_mm"], size, a.view_mm))
+    tgt_f = tgt.astype(np.float64) / 255.0 if tgt.dtype == np.uint8 else tgt.astype(np.float64)
+    art.save_png(job["out"] + ".target.png", art.polar_to_cartesian(tgt_f, m["r_in_mm"], m["r_out_mm"], size, a.view_mm))
     os.unlink(acc_path)
     # ---- report ----
     if meta.get("hybrid", {}).get("mode") == "udf":
@@ -691,26 +731,28 @@ def cmd_verify(a):
     ok = n.sum(axis=-1) > 0
     if ok.any():
         n_prim = len(cal) - 1
-        lin_t = optics.srgb_to_linear(tgt.astype(np.float64))
-        fr = mixer.fractions(tgt.astype(np.float64))[..., :n_prim]
-        if nr > tgt.shape[0] or nt > tgt.shape[1]:
-            # preview grid is finer than `.target.npy`: pull from `tgt` instead of scattering (which leaves zero holes)
+        tgt_is_2d = (tgt_f.ndim == 2)
+        lin_t = optics.srgb_to_linear(tgt_f)
+        fr = mixer.fractions(tgt_f)[..., :n_prim]
+        if nr > tgt_f.shape[0] or nt > tgt_f.shape[1]:
+            # preview grid is finer than `.target.npy`: pull from `tgt_f` instead of scattering (which leaves zero holes)
             pr = r_in + (np.arange(nr) + 0.5) / nr * (r_out - r_in)
-            ti_r = np.floor((pr - m["r_in_mm"]) / (m["r_out_mm"] - m["r_in_mm"]) * tgt.shape[0]).astype(int)
-            in_r = (ti_r >= 0) & (ti_r < tgt.shape[0])
-            ti_rc = np.clip(ti_r, 0, tgt.shape[0] - 1)
-            ti_c = np.clip(np.floor((np.arange(nt) + 0.5) / nt * tgt.shape[1]).astype(int), 0, tgt.shape[1] - 1)
-            t2 = np.zeros((nr, nt, 3))
-            t2[in_r] = tgt[ti_rc[in_r]][:, ti_c]
+            ti_r = np.floor((pr - m["r_in_mm"]) / (m["r_out_mm"] - m["r_in_mm"]) * tgt_f.shape[0]).astype(int)
+            in_r = (ti_r >= 0) & (ti_r < tgt_f.shape[0])
+            ti_rc = np.clip(ti_r, 0, tgt_f.shape[0] - 1)
+            ti_c = np.clip(np.floor((np.arange(nt) + 0.5) / nt * tgt_f.shape[1]).astype(int), 0, tgt_f.shape[1] - 1)
+            t2 = np.zeros((nr, nt)) if tgt_is_2d else np.zeros((nr, nt, 3))
+            t2[in_r] = tgt_f[ti_rc[in_r]][:, ti_c]
             exp = np.zeros((nr, nt, 3))
             exp[in_r] = mixer.render(fr[ti_rc[in_r]][:, ti_c])
             ok_cmp = ok & in_r[:, None]
         else:
             # requested picture averaged (in linear light) over every preview cell
-            tr = m["r_in_mm"] + (np.arange(tgt.shape[0]) + 0.5) / tgt.shape[0] * (m["r_out_mm"] - m["r_in_mm"])
+            tr = m["r_in_mm"] + (np.arange(tgt_f.shape[0]) + 0.5) / tgt_f.shape[0] * (m["r_out_mm"] - m["r_in_mm"])
             ci = np.floor((tr - r_in) / (r_out - r_in) * nr).astype(int)
-            cj = np.floor((np.arange(tgt.shape[1]) + 0.5) / tgt.shape[1] * nt).astype(int)
-            acc_t = np.zeros((nr, nt, 3)); cnt_t = np.zeros((nr, nt, 1))
+            cj = np.floor((np.arange(tgt_f.shape[1]) + 0.5) / tgt_f.shape[1] * nt).astype(int)
+            acc_t = np.zeros((nr, nt)) if tgt_is_2d else np.zeros((nr, nt, 3))
+            cnt_t = np.zeros((nr, nt)) if tgt_is_2d else np.zeros((nr, nt, 1))
             okr = (ci >= 0) & (ci < nr)
             np.add.at(acc_t, (ci[okr][:, None], cj[None, :]), lin_t[okr])
             np.add.at(cnt_t, (ci[okr][:, None], cj[None, :]), 1.0)
@@ -722,19 +764,19 @@ def cmd_verify(a):
             if stripe_um > 0:
                 ncell = int(round((r_out - r_in) * 1000 / stripe_um))
                 rc = r_in + (np.arange(ncell) + 0.5) * stripe_um / 1000
-                rows = np.clip(((rc - m["r_in_mm"]) / (m["r_out_mm"] - m["r_in_mm"]) * tgt.shape[0]).astype(int), 0, tgt.shape[0] - 1)
+                rows = np.clip(((rc - m["r_in_mm"]) / (m["r_out_mm"] - m["r_in_mm"]) * tgt_f.shape[0]).astype(int), 0, tgt_f.shape[0] - 1)
                 pc = np.floor((rc - r_in) / (r_out - r_in) * nr).astype(int)
             else:
-                rows, pc = np.arange(tgt.shape[0])[okr], ci[okr]
+                rows, pc = np.arange(tgt_f.shape[0])[okr], ci[okr]
             np.add.at(acc_f, (pc[:, None], cj[None, :]), fr[rows])
             np.add.at(cnt_f, (pc[:, None], cj[None, :]), 1.0)
             exp = mixer.render(acc_f / np.maximum(cnt_f, 1))
-            ok_cmp = ok & (cnt_t[..., 0] > 0)
-        art.save_png(job["out"] + ".target_polar.png", t2.transpose(1, 0, 2))
-        art.save_png(job["out"] + ".expected_polar.png", exp.transpose(1, 0, 2))
+            ok_cmp = ok & ((cnt_t if tgt_is_2d else cnt_t[..., 0]) > 0)
+        art.save_png(job["out"] + ".target_polar.png", t2.T if tgt_is_2d else t2.transpose(1, 0, 2))
+        art.save_png(job["out"] + ".expected_polar.png", exp[..., 0].T if is_mono else exp.transpose(1, 0, 2))
         if ok_cmp.any():
             e1 = np.abs(rgb - exp)[ok_cmp]
-            e2 = np.abs(rgb - t2)[ok_cmp]
+            e2 = np.abs((rgb[..., :1] if tgt_is_2d else rgb) - (t2[..., None] if tgt_is_2d else t2))[ok_cmp]
             print("simulated burn vs palette prediction (sRGB units): mean abs error %.3f, 95th percentile %.3f" % (e1.mean(), np.percentile(e1, 95)))
             print("simulated burn vs requested picture      : mean abs error %.3f, 95th percentile %.3f  (includes the black-level lift)" % (e2.mean(), np.percentile(e2, 95)))
             st["err_vs_expected"] = float(e1.mean())

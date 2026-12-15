@@ -282,8 +282,18 @@ def disc_canvas_grid(size, view_mm=60.0):
     return x, y, r, az
 
 
-def _resize_like_cartesian_job(img, r_fit, cell_um, binary=False):
-    im = img if (binary and img.mode == "1") else img.convert("RGB")
+def _resize_like_cartesian_job(img, r_fit, cell_um, binary=False, mono=False):
+    if binary:
+        im = img if img.mode in ("1", "L") else img.convert("L")
+    elif mono:
+        if img.mode in ("1", "L"):
+            im = img
+        elif img.mode == "LA":
+            im = img.getchannel("L")
+        else:
+            im = img if img.mode == "RGB" else img.convert("RGB")
+    else:
+        im = img if img.mode == "RGB" else img.convert("RGB")
     w, h = im.size
     if cell_um and float(cell_um) > 0:
         max_short = int(round(2.0 * float(r_fit) * 1000.0 / float(cell_um)))
@@ -292,6 +302,8 @@ def _resize_like_cartesian_job(img, r_fit, cell_um, binary=False):
             scale = max_short / float(short)
             w = max(2, int(round(w * scale)))
             h = max(2, int(round(h * scale)))
+            if im.mode == "1" and not binary:
+                im = im.convert("L")
             resamp = Image.Resampling.NEAREST if im.mode == "1" else Image.Resampling.LANCZOS
             im = im.resize((w, h), resamp)
     return im
@@ -305,18 +317,8 @@ def sample_disc_cartesian(img, size, r_in, r_out, r_fit=None, mirror=False, rota
     and `covered_mask` additionally requires falling inside the image domain.
     """
     r_fit_eff = float(r_fit or r_out)
-    im = _resize_like_cartesian_job(img, r_fit_eff, cell_um, binary=binary)
-    if binary:
-        bits = art.binarize_image(im, method=binary_method, threshold=threshold, invert=invert)
-        h, w = bits.shape
-    else:
-        arr = np.asarray(im, dtype=np.float64) / 255.0
-        if mono and invert:
-            arr = 1.0 - arr
-        if mono:
-            y = optics.srgb_to_linear(arr) @ optics.M_RGB2XYZ[1]
-            arr = np.repeat(optics.linear_to_srgb(np.clip(y, 0.0, 1.0))[..., None], 3, axis=-1)
-        h, w = arr.shape[:2]
+    im = _resize_like_cartesian_job(img, r_fit_eff, cell_um, binary=binary, mono=mono)
+    w, h = im.size
 
     _x, _y, r, az = disc_canvas_grid(size, view_mm)
     active = (r >= r_in) & (r < r_out)
@@ -330,44 +332,117 @@ def sample_disc_cartesian(img, size, r_in, r_out, r_fit=None, mirror=False, rota
     sx = r[active] * np.cos(ang) * (-1.0 if mirror else 1.0)
     sy = r[active] * np.sin(ang)
 
+    vals = np.zeros((active.sum(), 3), dtype=np.float64)
     if binary:
         px_i = np.floor(w * 0.5 + sx * scale).astype(np.int64)
         py_i = np.floor(h * 0.5 + sy * scale).astype(np.int64)
         inside = (px_i >= 0) & (py_i >= 0) & (px_i < w) & (py_i < h)
-        vals = np.zeros((active.sum(), 3), dtype=np.float64)
         if inside.any():
-            bvals = bits[py_i[inside], px_i[inside]].astype(np.float64)[:, None]
-            vals[inside] = np.repeat(bvals, 3, axis=1)
+            if im.mode == "1":
+                raw = np.frombuffer(im.tobytes(), dtype=np.uint8)
+                b = art._sample_1bit_bytes(raw, (w + 7) // 8, py_i[inside], px_i[inside]).astype(bool)
+            elif binary_method == "floyd-steinberg":
+                im_1 = im.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+                raw = np.frombuffer(im_1.tobytes(), dtype=np.uint8)
+                b = art._sample_1bit_bytes(raw, (w + 7) // 8, py_i[inside], px_i[inside]).astype(bool)
+            elif binary_method in ("threshold", "otsu"):
+                arr_u8 = np.asarray(im, dtype=np.uint8)
+                if binary_method == "otsu":
+                    hist = np.zeros(256, dtype=np.int64)
+                    for y0 in range(0, h, 256):
+                        hist += np.bincount(arr_u8[y0:min(y0 + 256, h)].ravel(), minlength=256)
+                    thr = art._otsu_from_hist(hist)
+                else:
+                    thr = int(threshold)
+                b = arr_u8[py_i[inside], px_i[inside]] >= thr
+            else:
+                raise ValueError("unknown binary method: %s" % binary_method)
+            if invert:
+                b = ~b
+            vals[inside] = b.astype(np.float64)[:, None]
     else:
         px = w * 0.5 + sx * scale - 0.5
         py = h * 0.5 + sy * scale - 0.5
         if w < 2 or h < 2:
             inside = (px >= -0.5) & (py >= -0.5) & (px < w - 0.5) & (py < h - 0.5)
-            vals = np.zeros((active.sum(), 3), dtype=np.float64)
-            vals[inside] = arr[0, 0]
+            if inside.any():
+                if im.mode == "1":
+                    raw = np.frombuffer(im.tobytes(), dtype=np.uint8)
+                    v = np.full(int(inside.sum()), float(art._sample_1bit_bytes(raw, (w + 7) // 8, 0, 0)), dtype=np.float64)
+                    if mono and invert:
+                        v = 1.0 - v
+                    vals[inside] = v[:, None]
+                elif im.mode == "L":
+                    v = np.full(int(inside.sum()), float(np.asarray(im, dtype=np.uint8)[0, 0]) / 255.0, dtype=np.float64)
+                    if mono and invert:
+                        v = 1.0 - v
+                    vals[inside] = v[:, None]
+                else:
+                    v = np.broadcast_to(np.asarray(im, dtype=np.uint8)[0, 0].astype(np.float64) / 255.0, (int(inside.sum()), 3)).copy()
+                    if mono:
+                        if invert:
+                            v = 1.0 - v
+                        y_lin = np.clip(optics.srgb_to_linear(v) @ optics.M_RGB2XYZ[1], 0.0, 1.0)
+                        v = optics.linear_to_srgb(y_lin)[:, None]
+                    vals[inside] = v
         else:
             inside = (px >= 0.0) & (py >= 0.0) & (px < w - 1) & (py < h - 1)
-            vals = np.zeros((active.sum(), 3), dtype=np.float64)
             if inside.any():
                 pxi = px[inside]
                 pyi = py[inside]
                 x0 = np.floor(pxi).astype(np.int64)
                 y0 = np.floor(pyi).astype(np.int64)
-                fx = (pxi - x0)[:, None]
-                fy = (pyi - y0)[:, None]
-                vals[inside] = (
-                    arr[y0, x0] * (1.0 - fx) * (1.0 - fy)
-                    + arr[y0, x0 + 1] * fx * (1.0 - fy)
-                    + arr[y0 + 1, x0] * (1.0 - fx) * fy
-                    + arr[y0 + 1, x0 + 1] * fx * fy
-                )
+                fx = pxi - x0
+                fy = pyi - y0
+                if im.mode == "1":
+                    raw = np.frombuffer(im.tobytes(), dtype=np.uint8)
+                    stride = (w + 7) // 8
+                    v = (
+                        art._sample_1bit_bytes(raw, stride, y0, x0) * (1.0 - fx) * (1.0 - fy)
+                        + art._sample_1bit_bytes(raw, stride, y0, x0 + 1) * fx * (1.0 - fy)
+                        + art._sample_1bit_bytes(raw, stride, y0 + 1, x0) * (1.0 - fx) * fy
+                        + art._sample_1bit_bytes(raw, stride, y0 + 1, x0 + 1) * fx * fy
+                    )
+                    if mono and invert:
+                        v = 1.0 - v
+                    vals[inside] = v[:, None]
+                elif im.mode == "L":
+                    arr_u8 = np.asarray(im, dtype=np.uint8)
+                    v = (
+                        arr_u8[y0, x0] * (1.0 - fx) * (1.0 - fy)
+                        + arr_u8[y0, x0 + 1] * fx * (1.0 - fy)
+                        + arr_u8[y0 + 1, x0] * (1.0 - fx) * fy
+                        + arr_u8[y0 + 1, x0 + 1] * fx * fy
+                    ) / 255.0
+                    if mono and invert:
+                        v = 1.0 - v
+                    vals[inside] = v[:, None]
+                else:
+                    arr_u8 = np.asarray(im, dtype=np.uint8)
+                    fx3 = fx[:, None]
+                    fy3 = fy[:, None]
+                    v = (
+                        arr_u8[y0, x0] * (1.0 - fx3) * (1.0 - fy3)
+                        + arr_u8[y0, x0 + 1] * fx3 * (1.0 - fy3)
+                        + arr_u8[y0 + 1, x0] * (1.0 - fx3) * fy3
+                        + arr_u8[y0 + 1, x0 + 1] * fx3 * fy3
+                    ) / 255.0
+                    if mono:
+                        if invert:
+                            v = 1.0 - v
+                        y_lin = np.clip(optics.srgb_to_linear(v) @ optics.M_RGB2XYZ[1], 0.0, 1.0)
+                        v = optics.linear_to_srgb(y_lin)[:, None]
+                    vals[inside] = v
     rgb[active] = vals
     covered[active] = inside
     return rgb, active, covered
 
 
-def sample_disc_testcard(kind, size, r_in, r_out, view_mm=60.0):
+def sample_disc_testcard(kind, size, r_in, r_out, view_mm=60.0, mono=False, binary=False,
+                         binary_method="threshold", threshold=128, invert=False):
     """Sample built-in `testcard` or `radial-testcard` onto a `(size, size)` disc canvas."""
+    if binary:
+        mono = True
     nr = min(max(int(np.ceil((r_out - r_in) / 0.05)), 256), 1024)
     nt = 1024
     if kind == "testcard":
@@ -382,7 +457,18 @@ def sample_disc_testcard(kind, size, r_in, r_out, view_mm=60.0):
     if active.any():
         ri = np.clip(((r[active] - r_in) / (r_out - r_in) * nr).astype(np.int64), 0, nr - 1)
         ti = np.clip((az[active] * nt).astype(np.int64), 0, nt - 1)
-        rgb[active] = polar[ri, ti]
+        if binary:
+            y_lin = np.clip(optics.srgb_to_linear(polar) @ optics.M_RGB2XYZ[1], 0.0, 1.0)
+            u8 = np.clip(np.floor(optics.linear_to_srgb(y_lin) * 255.0 + 0.5), 0, 255).astype(np.uint8)
+            bits = art.binarize_image(Image.fromarray(u8, mode="L"), method=binary_method, threshold=threshold, invert=invert)
+            rgb[active] = bits[ri, ti].astype(np.float64)[:, None]
+        elif mono:
+            src = (1.0 - polar) if invert else polar
+            y_lin = np.clip(optics.srgb_to_linear(src) @ optics.M_RGB2XYZ[1], 0.0, 1.0)
+            polar_g = optics.linear_to_srgb(y_lin)
+            rgb[active] = polar_g[ri, ti][:, None]
+        else:
+            rgb[active] = polar[ri, ti]
     return rgb, active, active.copy()
 
 

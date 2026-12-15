@@ -98,36 +98,50 @@ def sample_white(img, px):
 
 
 def fit_primaries(xyz, areas):
-    """(n,3) measured XYZ + (n,4) area fractions -> (4,3) primaries and the residuals.
+    """(n,3) measured XYZ + (n,K) area fractions -> (K,3) primaries and the residuals.
 
-    P_K is read off the patch that is pure dark (area 1); the three chromatic primaries come from
-    a least-squares solve of the rest, with the dark contribution subtracted."""
+    P_K is read off the patch that is pure dark (area 1); the K-1 bright/chromatic primaries come
+    from a least-squares solve of the rest, with the dark contribution subtracted."""
     xyz = np.asarray(xyz, dtype=float)
     a = np.asarray(areas, dtype=float)
-    dark_rows = np.nonzero(a[:, 3] > 0.999)[0]
+    n_pat = a.shape[1]
+    n_prim = n_pat - 1
+    dark_rows = np.nonzero(a[:, n_prim] > 0.999)[0]
     if not dark_rows.size:
         raise ValueError("the chart has no pure dark patch: cannot fix P_K")
-    P = np.zeros((4, 3))
-    P[3] = xyz[dark_rows].mean(axis=0)
-    chroma = a[:, :3].sum(axis=1) > 1e-6
-    resid = xyz[chroma] - a[chroma, 3:4] * P[3]
-    sol, *_ = np.linalg.lstsq(a[chroma, :3], resid, rcond=None)   # rows: R, G, B
-    P[:3] = sol
+    P = np.zeros((n_pat, 3))
+    P[n_prim] = xyz[dark_rows].mean(axis=0)
+    chroma = a[:, :n_prim].sum(axis=1) > 1e-6
+    resid = xyz[chroma] - a[chroma, n_prim:n_prim + 1] * P[n_prim]
+    sol, *_ = np.linalg.lstsq(a[chroma, :n_prim], resid, rcond=None)
+    P[:n_prim] = sol
     pred = a @ P
     err = xyz - pred
     return P, err
 
 
-def areas_of(bands, sections=("P", "D", "N", "M")):
+def areas_of(bands, sections=("P", "D", "N", "M"), n_pat=None):
     """(names, areas) of the fitting patches: the mixing weight / 255, i.e. the median's area
     fraction.  Works both on a layout (content only) and on a `.card.json` (`weights` present)."""
+    if n_pat is None:
+        for b in bands:
+            if sections is not None and b["section"] not in sections:
+                continue
+            if isinstance(b.get("weights"), (list, tuple)):
+                n_pat = len(b["weights"])
+                break
+            if b["content"][0] == "area":
+                n_pat = len(b["content"][1])
+                break
+        if n_pat is None:
+            n_pat = 4
     names, a = [], []
     for b in bands:
         if sections is not None and b["section"] not in sections:
             continue
         kind = b["content"][0]
         if kind == "pattern":
-            w = np.zeros(4)
+            w = np.zeros(n_pat)
             w[b["content"][1]] = 1.0
         elif kind == "area":
             f = np.asarray(b["content"][1], dtype=float)
@@ -170,7 +184,8 @@ def reports(names, areas, xyz, P):
 
 
 def save_profile(path, P, light, K, media=None, drive=None, extra=None):
-    prof = dict(primaries_xyz=[list(map(float, p)) for p in P[:3]], dark_xyz=list(map(float, P[3])),
+    P = np.asarray(P, dtype=float)
+    prof = dict(primaries_xyz=[list(map(float, p)) for p in P[:-1]], dark_xyz=list(map(float, P[-1])),
                 light=light, K=float(K), media=media, drive=drive)
     if extra:
         prof.update(extra)
