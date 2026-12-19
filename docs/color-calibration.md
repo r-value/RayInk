@@ -54,6 +54,8 @@ The chart spans 47 concentric bands (18.08 GiB on BD-RE):
 - **C**: 18 chromatic patches of the X-Rite ColorChecker Classic (skin, sky, foliage, etc.).
 - **I**: 3 index rings for automatic radial registration.
 
+For 2-pattern monochrome calibration (`rayink calchart --mono`), RayInk builds a compact **9-band** chart (`44,551` clusters = `2.72 GiB` on BD-RE, `r = 24.62..30.52 mm`) containing 2 index rings, inner/outer `L555` + dark repeats, and `25% / 50% / 75%` density steps. `rayink/profile.py` (`fit_primaries`, `save_profile`, `load_profile`) supports 2-pattern profiles and `rayink preview --mono --profile <profile.json>` loads them, while the `tools/fit_profile.py` CLI script currently targets the 4-pattern RGB chart.
+
 ### Step 2: Photograph in RAW (linear ProPhoto RGB)
 
 > **Important**: RayInk's pure green and blue grating primaries lie **outside the sRGB gamut**. Standard camera/phone JPEGs clip these channels and apply unknown tone curves.

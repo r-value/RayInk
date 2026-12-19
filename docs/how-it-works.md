@@ -95,3 +95,15 @@ By the grating equation `λ = K · Λ` (default viewing factor `K = sin(θ_in) +
 - **Area mixing**: Colors are mixed track-by-track (`--stripe-tracks 0`) using low-discrepancy dithering at single-track × single-frame granularity (`0.32 µm × 144 µm`), invisible at normal viewing distances.
 
 ![Default sRGB gamut coverage](assets/gamut.png)
+
+---
+
+## 6. Monochrome & Sub-Block Edge Refinement
+
+For grayscale or 1-bit binary artwork that prioritizes contrast and fine spatial detail over color, `--mono` switches to a 2-pattern palette (`L555` at `555 nm` + UV `K` at `7.0 cb`, modeled by `rayink/optics.py::MonoMixer`):
+
+- **Higher brightness & contrast**: Concentrating 100% of bright area into `L555` yields **~60.8 : 1** luminance contrast lossless (**~57.2 : 1** in `--fast`, nearly 2× RGB white's `31.5 : 1`) and ~2× peak brightness. Monochrome defaults to `--block-group 2` (`10.3 µm` tangential phase diversity) and `--color-blocks 1` (`5.14 µm` cells), using compact `cartesian-u8` (`1 B/px`) or `cartesian-bit` / `polar-bit` (`1/8 B/px`) maps.
+- **1-bit direct lookup (`--binary`)**: Bypasses bilinear resampling and internal R2 dithering so every disc position reads its exact nearest-neighbor source bit.
+- **Intra-DC-block splitting (`--sub-blocks 1..69`)**: Controls where bright/dark transitions can land inside each `69`-cb (`5.14 µm`) DC block—for example `--sub-blocks 2` (`2.57 µm` half-blocks); higher values such as `--sub-blocks 23` align boundaries to 3-cb 17PP words to reduce edge quantization on `2.57 µm`-scale features, while optical visibility itself requires multiple grating cycles and is currently verified at `~2.57 µm` stripes. In `core/src/plan.rs`, split blocks use unified 3-cb / 12-slot bitmask memoization (`split_phi_bins = 8` in `--fast`) and dark-seam anti-phase weighting (`SEAM_SUPPRESS_CBS = 6`, `γ = 0.35`) to suppress bright-grating leakage into adjacent dark edges.
+
+See [`monochrome.md`](monochrome.md) for CLI workflows and the monochrome resolution test card.

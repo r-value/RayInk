@@ -77,6 +77,8 @@ rayink generate --image pic.png --out out/art.img \
 rayink verify --job out/art.img.job.json --gpu
 ```
 
+> **Note:** `--mono` and `--binary` jobs work with `--gpu` at `--sub-blocks 1`, whereas `--sub-blocks > 1` (e.g., `2.57 µm` sub-block monochrome modes) is CPU-only—use `rayink generate --fast` and CPU `rayink verify` instead.
+
 Or invoke the binaries directly:
 
 ```bash

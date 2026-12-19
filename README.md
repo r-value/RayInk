@@ -37,12 +37,13 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 
 - **100% Standard User Data**: No modified drive firmware or custom writing hardware—burn the generated `.img` raw from LBA 0 on a standard Blu-ray writer.
 - **Wide Color Gamut & Contrast**: **99.96% sRGB** chromaticity coverage and **31.5 : 1** white-to-dark contrast at `K = 0.60` (620 / 535 / 458 nm primaries + 313 nm UV-dark pattern).
+- **High-Contrast Monochrome & Extreme-Resolution Binary Mode**: 2-pattern `L555` + UV `K` diffraction (`--mono` / `--binary`) delivers **~60.8 : 1** luminance contrast lossless (**~57.2 : 1** in `--fast`, nearly 2× RGB white), ~2× peak brightness, 1-bit nearest-neighbor direct lookup (`--binary`), and sub-block refinement (`--sub-blocks`) verified down to `2.57 µm`-scale stripes. See [`docs/monochrome.md`](docs/monochrome.md).
 - **DC-Locked & Drive-Robust**: Locks the drive's greedy DC control bits (`--gm 3`), achieving ~94.8% of the ideal binary grating bound (`2/π`) while remaining bit-identical across all 8 block-end greedy DC drive variants (and within `~10⁻⁶` across all 16 variants including peak/sum-of-squares).
 - **Speckle-Suppressed Phase Diversity**: Tangential phase diversity (`--radial free --block-jitter 1 --block-group 4`, verified on real BD-RE burns) produces fine isotropic grain under point-like light sources without requiring track-to-track phase alignment or knowing the drive's exact DC algorithm.
 - **Fast Rust Solver + Optional CUDA Acceleration**:
   - Full 25 GB disc generation (381,856 clusters): **~45–53 min** lossless on 16 CPU threads (~350 MB RAM, **~2.7×** steady-state with `--bis-suffix`), **~2.7–2.8 min (~20×–22×)** end-to-end in CPU `--fast` mode (measured **2.69 min** for 25.0 GB BD-R / **2.79 min** for 22.56 GiB BD-RE at `--color-blocks 4`, **-0.18%** weighted diffraction efficiency loss, **99.83%** sRGB gamut coverage, `Δxy ≤ 0.0022`, `W:K` `31.5:1 → 29.8:1`, **0/16** drive-variant bit diffs; see [`docs/performance.md`](docs/performance.md#cpu-fast-mode-rayink-generate---fast--measured-trade-offs)), and **~3.1×–4.7× faster** steady-state with optional CUDA generation (`--gpu`, optionally adding `--gpu-bis-suffix`).
   - Independent full-disc burn verifier (reads only the final user-data image): **~18.1 min** on CPU, or **~4.2 min (4.3×)** with optional CUDA acceleration.
-- **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card`), optional residual twist fine-tuning (`rayink twist`) on top of [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, and RAW color-calibration charts (`rayink calchart` + `tools/fit_profile.py`).
+- **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card --kind default|red|mono`), optional residual twist fine-tuning (`rayink twist`) on top of [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, and RAW color/luminance calibration charts (`rayink calchart [--mono]` + `tools/fit_profile.py`).
 
 ---
 
@@ -114,7 +115,19 @@ rayink generate --image pic.png --out out/art.img \
 rayink generate --image pic.png --out out/art.img \
     --media bd-re \
     --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
+
+# High-contrast monochrome grayscale (--mono) or 1-bit binary (--binary; add --sub-blocks 2 for 2.57 um features)
+rayink generate --image pic.png --out out/mono.img \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --mono --fast
+rayink generate --image lineart.png --out out/bin.img \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --binary --sub-blocks 2 --fast
+
+# Monochrome optical + resolution test card (80..2.57 um bars, radial rings, Siemens star, angled lines)
+rayink card --media bd-re --kind mono --out out/mono_card.img \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --fast
 ```
+
+See [`docs/monochrome.md`](docs/monochrome.md) for `--mono`, `--binary`, `--sub-blocks`, and `card --kind mono` details.
 
 Replace `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` with the values calibrated in Step 2 (for example, `24.6025323062103,58.246001370414724,12219392` for a specific calibrated disc batch).
 
@@ -165,12 +178,12 @@ Burn both artwork-only `.img` files (raw user data, no filesystem) and hybrid `.
 
 | Command | Purpose |
 |---|---|
-| `rayink preview` | Fast pre-generation preview of disc layout, palette/gamut prediction, dark-arc guides, and viewing-angle dispersion |
-| `rayink generate` | Render an image (`--image`) or built-in test card (`--testcard` / `--radial-testcard`) to a raw user-data `.img` |
+| `rayink preview` | Fast pre-generation preview of disc layout, palette/gamut prediction, dark-arc guides, and viewing-angle dispersion (`--mono` / `--binary` supported) |
+| `rayink generate` | Render an image (`--image`) or built-in test card (`--testcard` / `--radial-testcard`) to a raw user-data `.img` (`--mono`, `--binary`, `--sub-blocks`) |
 | `rayink verify` | Independently re-encode the generated `.img`, check 16 drive variants, and output simulated burn previews |
-| `rayink palette` | Calibrate and print the diffraction palette (amplitudes, gamut coverage, contrast) |
-| `rayink card` | Generate a multi-band diagnostic ring test card with 5 geometry index rings (`--kind default` or `red`) |
-| `rayink calchart` | Generate a 47-band color-calibration chart (known area fractions + ColorChecker Classic patches) |
+| `rayink palette` | Calibrate and print the diffraction palette (`--mono` for 2-pattern `L555`/`K`, or 4-pattern RGB/K) |
+| `rayink card` | Generate a multi-band diagnostic ring test card with index rings (`--kind default`, `red`, or `mono`) |
+| `rayink calchart` | Generate a 47-band color calibration chart (or 9-band 2-pattern chart with `--mono`) |
 | `rayink twist` | Fit spiral geometry corrections from index-ring spoke rotations measured on a burnt test card |
 
 ---
@@ -178,6 +191,7 @@ Burn both artwork-only `.img` files (raw user data, no filesystem) and hybrid `.
 ## Documentation
 
 - [**Burning & Geometry Calibration Guide**](docs/burning-guide.md) — [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, `--inner-outer` generation, raw BD-R / BD-RE burning, optional `rayink twist` fine-tuning, and viewing tips.
+- [**Monochrome & Extreme-Resolution Guide**](docs/monochrome.md) — Grayscale `--mono`, 1-bit `--binary` direct mode, `--sub-blocks` refinement (verified at 2.57 µm stripes), and the monochrome resolution test card (`rayink card --kind mono`).
 - [**How RayInk Works**](docs/how-it-works.md) — Blu-ray channel controllability, DC lock, Viterbi trellis, tangential phase diversity, and color synthesis.
 - [**Color Calibration**](docs/color-calibration.md) — Linear area-mixing model, angle/illuminant tolerances, and RAW photography workflow.
 - [**Blu-ray Physical Format Reference**](docs/bd-format.md) — Public patent sources, verbatim excerpts, and programmatic invariant checks.

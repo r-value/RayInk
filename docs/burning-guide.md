@@ -82,6 +82,7 @@ rayink generate --image my_art.png --out out/art.img \
 ```
 
 - **Orientation**: Provide the image as seen from the **data side** (no mirroring needed unless `--mirror` is set). The image center aligns with the disc center, its shorter side fits `--r-out` (or `--fit-radius`), and azimuth `0` points to the right (`--rotate` rotates in turns).
+- **Monochrome & extreme resolution**: For ~2× higher contrast (`~57–61 : 1`) or micrometer-scale 1-bit binary artwork, add `--mono` or `--binary` (optionally with `--sub-blocks > 1` on CPU for `2.57 µm`-scale features); see [`monochrome.md`](monochrome.md).
 - **Quick test band**: Use `--r-out 30` to generate only the inner ring first and verify orientation/twist before committing to a full-disc burn.
 - **Verification**: Always inspect the simulated burn before burning a physical disc:
 
@@ -107,7 +108,7 @@ rayink card --media bd-re --out out/card.img \
 
 - Add `--scale 0.5` for a half-width card (~40% of the data) if you want a faster test burn.
 - Add `--layout-only` to generate the layout table (`out/card.img.card.md`) and visual legend (`out/card.img.legend.png`) in seconds without writing the image.
-- The card includes 5 **index rings** with 4 colored spokes (R at 0°, G at 90°, B at 180°, White at 270°) to measure residual spiral twist.
+- The default card includes 5 **index rings** with 4 colored spokes (R at 0°, G at 90°, B at 180°, White at 270°) to measure residual spiral twist. For monochrome optical & resolution testing (`80..2.57 µm` tangential bars, `40..0.64 µm` radial rings, Siemens star, microtext, rotated checkerboards, and angled 10-line sets), pass `--kind mono` (supports `--fast`; its 3 index rings use 4 bright spokes with a wider `0°` reference spoke; see [`monochrome.md`](monochrome.md#6-monochrome-optical--resolution-test-card-rayink-card---kind-mono)).
 
 Photograph the burnt test card and measure how far each index ring's red spoke is rotated relative to the innermost index ring (in degrees, positive toward the green spoke, with adjacent rings differing by < 0.5 turns). You can extract these automatically from a full-disc photo with `tools/photo_card.py lines`, then run:
 

@@ -44,7 +44,7 @@ For fast full-disc generation on CPU without requiring a CUDA GPU, `rayink gener
   - **Inter-block DP narrowing & exact in-block trellis**: `keep = 4`, `tkeep = 4`, `beam = 3.0`, `beam_in = 0.0` (exact 69-cb trellis inside memoized blocks eliminates the boundary drive-variant regressions seen when combining narrow `keep` with `beam_in = 5.0`).
   - **Discrete 8-bin group phase snapping (`phase.block_phi_bins = 8`)**: When `--radial free` and `--block-jitter > 0` are active (the default), each `block_group`'s starting phase is snapped to 8 uniformly spaced grid points while preserving exact linear phase advance (`69 * dphase`) inside the group.
   - **Full BIS memoization (`bis_phi_bins = 128`, `bis_suffix = true`)**: Non-zero BIS blocks (`j ∈ {7, 14, 21}`) are cached in a shard-capped (`8,192` entries/shard) `shared_bis_memo` table (with `--bis-suffix` accelerating cold misses). If `--block-jitter 0` or `--radial != free` is selected (continuous-phase fallback), `--fast` omits `block_phi_bins` and uses `bis_phi_bins = 16`.
-  - **2..4-block super-block memoization (`super_block = true`)**: Collapses BIS-free contiguous 2–4 block spans into a single lookup, reducing DP steps per frame from 28 to 12.
+  - **2..4-block super-block memoization (`super_block = true`)**: Collapses BIS-free contiguous 2–4 block spans into a single lookup, reducing DP steps per frame from 28 to 12. For `--sub-blocks > 1` monochrome jobs, `--fast` also enables 8-bin split-block memoization (`split_phi_bins = 8`), and `rayink card --kind mono --fast` applies the same fast-mode preset across test-card bands.
   - **Parallel finishing (`finish_mode = parallel`, `batch_clusters = 1024`)**: Runs tail modulation and bridge application across all CPU threads (`96.7%` speculative chain hit rate).
 
 Controlled ablation on 8,192-cluster cold-start slices (`color_blocks = 4`, `first_cluster = 120000`, 16 threads, verified with `rayink-core verify --variants-every 32`) against the lossless CPU baseline (`keep = 24, tkeep = 12, beam = 6.0, beam_in = 5.0`); full-disc runs amortize cold cache warmup further to reach the **2.69–2.79 min** end-to-end times above:
@@ -82,7 +82,7 @@ Summary of known trade-offs in `--fast` mode:
 - **White : dark luminance contrast (`W:K`)**: Moves from **31.47:1** to **29.84:1** (**-5.2%** / `-0.23 dB`) because `super_block` + narrow `keep=4` slightly elevates the visible residual haze floor (`DarkY`) of the 313 nm UV `K` pattern by **+5.78%** (rising from ~`3.18%` to ~`3.35%` of white luminance, i.e., **+0.17%** of white luminance; `K`'s median/max visible PSD stays at `-39.79 / -30.12 dB` vs. `-39.84 / -30.51 dB` baseline, with no colored sheen, and `rayink generate --fast` automatically calibrates the palette using `--fast` itself).
 - **Phase diversity quantization**: Under default `--radial free --block-jitter 1`, per-group starting phases are quantized to 8 equally spaced values (`0, 1/8, ..., 7/8` cycle) instead of continuous `U[0, 1)`. Because circular moments $\mathbb{E}[e^{i 2\pi k \phi}] = 0$ for all $1 \le k < 8$ and intra-group phase advance remains exact, spectral broadening and isotropic speckle suppression are preserved.
 - **RAM usage**: ~500–600 MB RSS (vs ~350 MB baseline) due to `bis_memo`/`super_memo` caches and `batch_clusters = 1024` parallel finishing buffers; `shared_bis_memo` is capped at 8,192 entries per shard (`2M` max entries) to bound memory on non-`free` radial modes.
-- **CPU-only**: `--fast` cannot be combined with `--gpu` (for GPU acceleration, use `--gpu --gpu-bis-suffix`).
+- **CPU-only**: `--fast` cannot be combined with `--gpu` (for GPU acceleration, use `--gpu --gpu-bis-suffix`). Conversely, `--sub-blocks > 1` monochrome refinement is CPU-only (`--fast` supported, `--gpu` unsupported).
 
 ### Profiling Breakdown (`RAYINK_PROF=1`)
 
@@ -108,7 +108,7 @@ Default solver parameters (`keep = 24`, `tkeep = 12`, `beam_in = 5.0`, `g_m = 3`
 
 ### CUDA Generator (`rayink generate --gpu` / `gpugen`)
 
-To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`), `core/src/bin/gpugen.rs` and `cuda/gpugen.cu` restructure `plan_range` and `Finisher` for GPU execution:
+To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`, `--sub-blocks 1`, including `--mono` and `--binary`), `core/src/bin/gpugen.rs` and `cuda/gpugen.cu` restructure `plan_range` and `Finisher` for GPU execution:
 
 - **Spaced Warmup & Read-Only VRAM Memo Table**: Warms up 256 spaced clusters on CPU (~134k entries, ~32 MB VRAM) and runs `memo_span_kernel` with 1 warp per cluster and shared-memory Top-24 merging (~2,320 clusters/s across the 93.7% memo-hit blocks; ~0.14% miss fallback).
 - **234-State Shared-Memory Pull-DP (`direct_bis_kernel`)**: Folds the 17PP parser state space down to 18 reachable classes × 13 parity-locked RDS values (`234` states/layer) with 9-group source-state max collapse, running exact in-block trellis (`beam_in = 0.0`) with parallel traceback and `b_clean - beam` filtered inline robustness repair (`0` differing bits across all 16 drive variants on 2,048 real-artwork clusters).
@@ -117,7 +117,7 @@ To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`),
 
 ### CUDA Verifier (`rayink verify --gpu` / `vgpu`)
 
-Unlike generation, **verification** is embarrassingly parallel across clusters: every cluster is verified independently from its starting channel state recorded in `<image>.states`.
+Unlike generation, **verification** is embarrassingly parallel across clusters: every cluster is verified independently from its starting channel state recorded in `<image>.states` (supports color, `--mono`, and `--binary` jobs at `--sub-blocks 1`; jobs with `--sub-blocks > 1` must be verified on CPU).
 
 - **CPU producer (`core/src/bin/vgpu.rs`)**: Reads 8192-cluster batches, computes ECC rows and per-block target phases in parallel via Rayon, and overlaps preparation with GPU execution via a double-buffered channel.
 - **GPU consumer (`cuda/vverify.cu`)**: Runs two separate kernels (`vverify_kernel` for 17PP encoding + coherent amplitude + RDS/run-length stats + polar preview accumulation, and `vverify_variants_kernel` for the 16 greedy DC drive variants).

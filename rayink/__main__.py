@@ -1,11 +1,11 @@
 """RayInk command line.
 
-  rayink palette  [--K 0.60] [--save palette.json]
+  rayink palette  [--mono] [--K 0.60] [--save palette.json]
   rayink preview  --image pic.png --out preview.png [disc / view options]
   rayink generate --image pic.png --out art.img [disc / view options]
   rayink generate --testcard      --out card.img --r-out 27
-  rayink card     --media bd-re --out card.img [--kind default|red]
-  rayink calchart --media bd-re --out cal.img
+  rayink card     --media bd-re --out card.img [--kind default|red|mono]
+  rayink calchart --media bd-re --out cal.img [--mono]
   rayink twist    --media bd-re --inner-outer IN,OUT,SECTORS --measure 24.9:0,33.5:4,...
   rayink verify   --job art.img.job.json [--gpu]
 """

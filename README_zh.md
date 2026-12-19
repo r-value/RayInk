@@ -37,12 +37,13 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 
 - **纯普通用户数据刻录**：无需改写光驱固件或专用硬件，将生成的 `.img` 从 LBA 0 裸写即可。
 - **高色域与高对比度**：默认模式（`K = 0.60`，基色 620 / 535 / 458 nm + 313 nm 紫外暗图样）覆盖 **99.96% sRGB** 色度三角形，白 : 暗亮度对比度 **31.5 : 1**。
+- **单色高对比与极限分辨率二值模式（`--mono` / `--binary` / `--sub-blocks`）**：采用 `L555` + 紫外 `K` 双图样衍射，无损亮度对比度达 **~60.8 : 1**（`--fast` 模式约 **57.2 : 1**，接近彩色白位 2 倍），峰值亮度翻倍；`--binary` 支持 1-bit 最近邻直接查表，`--sub-blocks` 亚块细化（目前已实测验证可见至 `2.57 µm` 级别条纹）。详见 [`docs/monochrome.md`](docs/monochrome.md)。
 - **DC 锁与光驱鲁棒性**：通过镜像对称码字与交替裕量锁定光驱的贪心 DC 控制位（`--gm 3`），谱线幅度达到理想二值光栅（`2/π`）的 ~94.8%，在 8 种块末判据光驱变体下逐位一致（在含峰值/平方和在内的全部 16 种变体下差异仅 `~10⁻⁶`）。
 - **切向相位分集抗散斑**：默认 `--radial free --block-jitter 1 --block-group 4`（已获 BD-RE 实盘验证），在阳光等点光源下呈现均匀细颗粒，不依赖跨轨道相位对齐，也不依赖猜测光驱的具体 DC 算法。
 - **高性能 Rust 引擎 + 可选 CUDA 加速**：
   - 25 GB 整盘生成（381,856 簇）：16 核 CPU 无损约 **45–53 分钟**（常驻内存约 350 MB，开启 `--bis-suffix` 稳态可提速 **~2.7×**），启用 CPU `--fast` 快速模式实测端到端 **2.7–2.8 分钟（~20×–22×）**（BD-R 整盘 `2 分 41 秒` / BD-RE 20 µm 整盘 `2 分 48 秒`；加权衍射效率损失仅 **-0.18%**，sRGB 色域覆盖 **99.83%**，`Δxy ≤ 0.0022`，白黑对比度 `31.5:1 → 29.8:1`，16 路光驱变体 **0** 比特差异；详见 [`docs/performance.md`](docs/performance.md#cpu-fast-mode-rayink-generate---fast--measured-trade-offs)），启用可选 CUDA 生成（`--gpu`，可附加 `--gpu-bis-suffix`）稳态可提速 **~3.1×–4.7×**。
   - 独立整盘验收模拟器（仅读最终用户数据镜像）：CPU 约 **18.1 分钟**，启用可选 CUDA 加速约 **4.2 分钟（4.3×）**。
-- **诊断与微调辅助工具**：内置径向诊断测试卡（`rayink card`）、基于 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准结果的残余扭转微调（`rayink twist`）以及 RAW 校色色卡（`rayink calchart` + `tools/fit_profile.py`）。
+- **诊断与微调辅助工具**：内置径向诊断测试卡（`rayink card --kind default|red|mono`）、基于 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准结果的残余扭转微调（`rayink twist`）以及 RAW 校色/亮度标定色卡（`rayink calchart [--mono]` + `tools/fit_profile.py`）。
 
 ---
 
@@ -108,7 +109,19 @@ rayink generate --image pic.png --out out/art.img \
 rayink generate --image pic.png --out out/art.img \
     --media bd-re \
     --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
+
+# 高对比度单色灰度（--mono）或 1-bit 二值模式（--binary；需要 2.57 um 级别细节可加 --sub-blocks 2）
+rayink generate --image pic.png --out out/mono.img \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --mono --fast
+rayink generate --image lineart.png --out out/bin.img \
+    --media bd-r --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --binary --sub-blocks 2 --fast
+
+# 单色光学 + 分辨率测试卡（含 80..2.57 um 线对、径向细环、西门子星、斜向条纹等）
+rayink card --media bd-re --kind mono --out out/mono_card.img \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --fast
 ```
+
+单色灰度、1-bit 二值、`--sub-blocks` 亚块边界细化与 `card --kind mono` 完整用法见 [`docs/monochrome.md`](docs/monochrome.md)。
 
 请将 `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` 替换为你第 2 步实际校准出的参数（例如某个特定已标定批次的 `24.6025323062103,58.246001370414724,12219392`）。
 
@@ -159,12 +172,12 @@ rayink verify --job out/art.img.job.json --gpu
 
 | 命令 | 用途 |
 |---|---|
-| `rayink preview` | 生成前秒级预览盘面构图、黑位与色域预测、整数簇暗弧位置及固定视角色散效果 |
-| `rayink generate` | 将图片（`--image`）或内置测试卡（`--testcard` / `--radial-testcard`）生成为用户数据镜像 `.img` |
+| `rayink preview` | 生成前秒级预览盘面构图、黑位与色域预测、整数簇暗弧位置及固定视角色散效果（支持 `--mono` / `--binary`） |
+| `rayink generate` | 将图片（`--image`）或内置测试卡（`--testcard` / `--radial-testcard`）生成为用户数据镜像 `.img`（支持 `--mono` / `--binary` / `--sub-blocks`） |
 | `rayink verify` | 独立重编码验证 `.img`，抽检 16 种光驱变体并生成模拟刻录预览图 |
-| `rayink palette` | 校准并打印当前调色板参数（幅度、色域覆盖率、对比度） |
-| `rayink card` | 生成多环带径向诊断测试卡（含 5 条几何索引环；支持 `--kind default` 或 `red`） |
-| `rayink calchart` | 生成 47 环带校色色卡（已知面积分数色块 + ColorChecker 经典色块） |
+| `rayink palette` | 校准并打印当前调色板参数（支持 `--mono` 双图样 `L555`/`K` 或默认四图样 RGB/K） |
+| `rayink card` | 生成多环带径向诊断测试卡（含几何索引环；支持 `--kind default`、`red` 或 `mono`） |
+| `rayink calchart` | 生成 47 环带校色色卡（或使用 `--mono` 生成 9 环带双图样单色标定卡） |
 | `rayink twist` | 根据实盘测试卡索引环的辐条转角拟合修正螺旋线几何参数 |
 
 ---
@@ -172,6 +185,7 @@ rayink verify --job out/art.img.job.json --gpu
 ## 文档导航
 
 - [**实盘刻录与几何标定指南**](docs/burning-guide.md) — [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准前置流程、指定 `--inner-outer` 生成镜像、BD-R / BD-RE 裸写要求、可选 `rayink twist` 微调与观看建议。
+- [**单色与极限分辨率使用指南**](docs/monochrome.md) — 灰度 `--mono`、1-bit `--binary` 直接模式、`--sub-blocks` 亚块细化（实测可见至 2.57 µm 级别条纹）及单色分辨率测试卡（`rayink card --kind mono`）。
 - [**核心原理解析**](docs/how-it-works.md) — 蓝光通道可控位、DC 锁、维特比网格、切向相位分集与散斑抑制、面积混色。
 - [**反射式光栅校色指南**](docs/color-calibration.md) — 线性面积混色模型、视角/光源容差表与 RAW 拍摄拟合流程。
 - [**蓝光物理格式参考**](docs/bd-format.md) — 公开专利出处、逐字摘录与程序化不变量校验。
