@@ -572,15 +572,7 @@ fn fill_cbuf(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp: f64) {
 }
 
 #[inline]
-fn fill_cbuf_split_at(
-    cbuf: &mut [f32; BLOCK_CBS],
-    p0: f64,
-    dp0: f64,
-    s1: usize,
-    s2: usize,
-    p1: f64,
-    dp1: f64,
-) {
+fn fill_cbuf_split_at(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp0: f64, s1: usize, s2: usize, p1: f64, dp1: f64) {
     if s2 == 0 {
         fill_cbuf_slice(&mut cbuf[..s1], p0, dp0);
         fill_cbuf_slice(&mut cbuf[s1..], p1, dp1);
@@ -592,19 +584,22 @@ fn fill_cbuf_split_at(
 }
 
 const SPLIT_SLOTS_12: [(usize, usize); 12] = [
-    (0, 5), (5, 11), (11, 17), (17, 23), (23, 28), (28, 34),
-    (34, 40), (40, 46), (46, 51), (51, 57), (57, 63), (63, 69),
+    (0, 5),
+    (5, 11),
+    (11, 17),
+    (17, 23),
+    (23, 28),
+    (28, 34),
+    (34, 40),
+    (40, 46),
+    (46, 51),
+    (51, 57),
+    (57, 63),
+    (63, 69),
 ];
 
 #[inline]
-fn fill_cbuf_mask12(
-    cbuf: &mut [f32; BLOCK_CBS],
-    p0: f64,
-    dp0: f64,
-    p1: f64,
-    dp1: f64,
-    mask12: u16,
-) {
+fn fill_cbuf_mask12(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp0: f64, p1: f64, dp1: f64, mask12: u16) {
     fill_cbuf(cbuf, p0, dp0);
     if mask12 == 0 {
         return;
@@ -621,12 +616,7 @@ fn fill_cbuf_mask12(
 const SEAM_SUPPRESS_CBS: usize = 6;
 const SEAM_SUPPRESS_GAMMA: f32 = 0.35;
 
-fn apply_dark_suppress(
-    cbuf: &mut [f32; BLOCK_CBS],
-    is_dark: &[bool; BLOCK_CBS],
-    p_bright: f64,
-    dp_bright: f64,
-) {
+fn apply_dark_suppress(cbuf: &mut [f32; BLOCK_CBS], is_dark: &[bool; BLOCK_CBS], p_bright: f64, dp_bright: f64) {
     if dp_bright <= 0.0 {
         return;
     }
@@ -732,11 +722,7 @@ fn fill_cbuf_target(cbuf: &mut [f32; BLOCK_CBS], bt: &BlockTarget) {
             for k in 0..BLOCK_CBS {
                 is_dark[k] = (((bt.mask >> k) & 1) != 0) ^ bt.plain0;
             }
-            let (pb, dpb) = if bt.plain1 {
-                (bt.phase_b, bt.dphase)
-            } else {
-                (bt.phase_b2, bt.dphase2)
-            };
+            let (pb, dpb) = if bt.plain1 { (bt.phase_b, bt.dphase) } else { (bt.phase_b2, bt.dphase2) };
             apply_dark_suppress(cbuf, &is_dark, pb, dpb);
         }
     }
@@ -1671,56 +1657,57 @@ impl Planner {
                     }
                 } else if split_memoizable {
                     let p_a0 = bt.phase_b;
-                    let (dbin0, dq0, p0_eff, mut dbin1, mut dq1, p1_eff, shape, plain0, mut plain1) =
-                        if bt.split_cb > 0 && bt.split_cb2 == 0 {
-                            let p_b0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
-                            let mut q1 = if bt.split_cb == HALF_BLOCK_CBS as u8 {
-                                HALF_BLOCK_CBS as u16
-                            } else {
-                                (((bt.split_cb as usize + 1) / 3) * 3).min(BLOCK_CBS) as u16
-                            };
-                            if j == 0 && (q1 as usize) <= SYNC_CBS {
-                                q1 = 0;
-                            }
-                            if q1 == 0 {
-                                (bt.dbin2, bt.dq2, p_b0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain1, false)
-                            } else if (q1 as usize) >= BLOCK_CBS {
-                                (bt.dbin, bt.dq, p_a0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain0, false)
-                            } else {
-                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, 0x8000u16 | q1, bt.plain0, bt.plain1)
-                            }
+                    let (dbin0, dq0, p0_eff, mut dbin1, mut dq1, p1_eff, shape, plain0, mut plain1) = if bt.split_cb > 0
+                        && bt.split_cb2 == 0
+                    {
+                        let p_b0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
+                        let mut q1 = if bt.split_cb == HALF_BLOCK_CBS as u8 {
+                            HALF_BLOCK_CBS as u16
                         } else {
-                            let (p_b0, mut raw_mask12) = if bt.split_cb > 0 {
-                                let pb0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
-                                let s1 = bt.split_cb as usize;
-                                let s2 = bt.split_cb2 as usize;
-                                let mut m12 = 0u16;
-                                for (k, &(a, b)) in SPLIT_SLOTS_12.iter().enumerate() {
-                                    if b.min(s2).saturating_sub(a.max(s1)) * 2 >= (b - a) {
-                                        m12 |= 1u16 << k;
-                                    }
-                                }
-                                (pb0, m12)
-                            } else {
-                                let mut m12 = 0u16;
-                                for (k, &(a, b)) in SPLIT_SLOTS_12.iter().enumerate() {
-                                    let slot_bits = ((1u128 << (b - a)) - 1) << a;
-                                    if (bt.mask & slot_bits).count_ones() as usize * 2 >= (b - a) {
-                                        m12 |= 1u16 << k;
-                                    }
-                                }
-                                (bt.phase_b2, m12)
-                            };
-                            if j == 0 {
-                                let b5 = (raw_mask12 >> 5) & 1;
-                                raw_mask12 = (raw_mask12 & 0xFE0) | (if b5 != 0 { 0x01F } else { 0 });
-                            }
-                            if (raw_mask12 & 1) != 0 {
-                                (bt.dbin2, bt.dq2, p_b0, bt.dbin, bt.dq, p_a0, (!raw_mask12) & 0xFFF, bt.plain1, bt.plain0)
-                            } else {
-                                (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, raw_mask12, bt.plain0, bt.plain1)
-                            }
+                            (((bt.split_cb as usize + 1) / 3) * 3).min(BLOCK_CBS) as u16
                         };
+                        if j == 0 && (q1 as usize) <= SYNC_CBS {
+                            q1 = 0;
+                        }
+                        if q1 == 0 {
+                            (bt.dbin2, bt.dq2, p_b0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain1, false)
+                        } else if (q1 as usize) >= BLOCK_CBS {
+                            (bt.dbin, bt.dq, p_a0, 0i32, 0.0f64, 0.0f64, 0u16, bt.plain0, false)
+                        } else {
+                            (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, 0x8000u16 | q1, bt.plain0, bt.plain1)
+                        }
+                    } else {
+                        let (p_b0, mut raw_mask12) = if bt.split_cb > 0 {
+                            let pb0 = bt.phase_b2 - bt.dphase2 * (bt.split_cb as f64);
+                            let s1 = bt.split_cb as usize;
+                            let s2 = bt.split_cb2 as usize;
+                            let mut m12 = 0u16;
+                            for (k, &(a, b)) in SPLIT_SLOTS_12.iter().enumerate() {
+                                if b.min(s2).saturating_sub(a.max(s1)) * 2 >= (b - a) {
+                                    m12 |= 1u16 << k;
+                                }
+                            }
+                            (pb0, m12)
+                        } else {
+                            let mut m12 = 0u16;
+                            for (k, &(a, b)) in SPLIT_SLOTS_12.iter().enumerate() {
+                                let slot_bits = ((1u128 << (b - a)) - 1) << a;
+                                if (bt.mask & slot_bits).count_ones() as usize * 2 >= (b - a) {
+                                    m12 |= 1u16 << k;
+                                }
+                            }
+                            (bt.phase_b2, m12)
+                        };
+                        if j == 0 {
+                            let b5 = (raw_mask12 >> 5) & 1;
+                            raw_mask12 = (raw_mask12 & 0xFE0) | (if b5 != 0 { 0x01F } else { 0 });
+                        }
+                        if (raw_mask12 & 1) != 0 {
+                            (bt.dbin2, bt.dq2, p_b0, bt.dbin, bt.dq, p_a0, (!raw_mask12) & 0xFFF, bt.plain1, bt.plain0)
+                        } else {
+                            (bt.dbin, bt.dq, p_a0, bt.dbin2, bt.dq2, p_b0, raw_mask12, bt.plain0, bt.plain1)
+                        }
+                    };
                     if shape == 0 {
                         dbin1 = 0;
                         dq1 = 0.0;

@@ -1,11 +1,63 @@
 //! Disc geometry, grating phase fields and the image (mixture) map.
 
 use crate::consts::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
+/// Single-layer 25 GB Blu-ray disc layout presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Media {
+    /// BD-R written sequentially without spare areas (PSN 0x100000, 381,856 clusters).
+    BdR,
+    /// BD-RE formatted with default spare areas: 4,096 inner + 8,192 outer clusters.
+    BdRe,
+}
+
+impl Media {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Media::BdR => "bd-r",
+            Media::BdRe => "bd-re",
+        }
+    }
+    pub fn lba0_psn(self) -> u32 {
+        match self {
+            Media::BdR => DATA_ZONE_FIRST_PSN,
+            Media::BdRe => DATA_ZONE_FIRST_PSN + 4096 * 32,
+        }
+    }
+    pub fn clusters(self) -> u64 {
+        match self {
+            Media::BdR => USER_CLUSTERS_25GB,
+            Media::BdRe => USER_CLUSTERS_25GB - 4096 - 8192,
+        }
+    }
+}
+
+/// Data-zone cluster index of the cluster at `lba0_psn`.
+pub fn zone_offset(lba0_psn: u32) -> Result<u64, String> {
+    if lba0_psn < DATA_ZONE_FIRST_PSN {
+        return Err("lba0_psn must be a cluster start at or after 0x100000".into());
+    }
+    let off = lba0_psn - DATA_ZONE_FIRST_PSN;
+    if off % 32 != 0 {
+        return Err("lba0_psn must be a cluster start at or after 0x100000".into());
+    }
+    Ok((off / 32) as u64)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscDescription {
+    pub r_lba0_mm: f64,
+    pub r_end_mm: f64,
+    pub turns: f64,
+    pub pitch_in_um: f64,
+    pub pitch_out_um: f64,
+}
+
 /// The spiral.  `rayink/geometry.py` implements the same model (see its docstring).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Geometry {
     /// radius (mm) of the channel bit that starts the RUB of cluster 0 of the data zone
     pub r0_mm: f64,
@@ -119,11 +171,6 @@ impl Geometry {
         }
         rj + d
     }
-    fn turns_of_radius(&self, r: f64) -> f64 {
-        let tb = self.table();
-        let j = (((r - self.r0_mm) / TABLE_STEP_MM).max(0.0) as usize).min(tb.t.len() - 2);
-        tb.t[j] + self.integrate(self.node(j), r).1
-    }
     /// cumulative turns of the spiral at channel bit x (may be fractional)
     #[inline]
     pub fn turns(&self, x: f64) -> f64 {
@@ -167,9 +214,245 @@ impl Geometry {
     pub fn frame_x(&self, n: u64, f: usize) -> f64 {
         (n as f64) * RUB_CBS as f64 + RUN_IN_CBS as f64 + (f * FRAME_CBS) as f64
     }
+    /// Nominal 25 GB single-layer BD-R geometry (r0 = 24 mm, pitch = 0.32 um, cb = 74.5 nm).
+    pub fn nominal() -> Self {
+        Geometry {
+            r0_mm: DATA_ZONE_R0_MM,
+            track_pitch_um: TRACK_PITCH_NM / 1000.0,
+            cb_nm: CHANNEL_BIT_NM,
+            theta0_turns: 0.0,
+            pitch_poly: None,
+            poly_r_in_mm: 0.0,
+            poly_r_out_mm: 0.0,
+            table: OnceLock::new(),
+        }
+    }
+    /// Cumulative turns of the spiral at radius `r` (mm).
+    pub fn turns_of_radius(&self, r: f64) -> f64 {
+        if self.profile().is_none() {
+            return (r - self.r0_mm) / (self.track_pitch_um * 1e-3);
+        }
+        let tb = self.table();
+        let j = (((r - self.r0_mm) / TABLE_STEP_MM).max(0.0) as usize).min(tb.t.len() - 2);
+        tb.t[j] + self.integrate(self.node(j), r).1
+    }
+    /// Channel bit index at radius `r` (mm).
+    pub fn x_of_radius(&self, r: f64) -> f64 {
+        let a = self.cb_nm * 1e-6;
+        if self.profile().is_none() {
+            return std::f64::consts::PI * (r * r - self.r0_mm * self.r0_mm) / (self.track_pitch_um * 1e-3 * a);
+        }
+        let tb = self.table();
+        let j = (((r - self.r0_mm) / TABLE_STEP_MM).max(0.0) as usize).min(tb.s.len() - 2);
+        (tb.s[j] + self.integrate(self.node(j), r).0) / a
+    }
+    /// Radius (mm) at the start of the RUB of data-zone cluster `zone_cluster` (may be fractional).
+    #[inline]
+    pub fn radius_of_cluster(&self, zone_cluster: f64) -> f64 {
+        self.radius_mm(zone_cluster * RUB_CBS as f64)
+    }
+    /// Data-zone cluster (fractional) whose RUB starts at radius `r_mm`.
+    #[inline]
+    pub fn cluster_of_radius(&self, r_mm: f64) -> f64 {
+        self.x_of_radius(r_mm) / RUB_CBS as f64
+    }
+    /// Geometry from a DiscImageStudio-style preset (`inner_mm`, `outer_mm`, `sectors`, optional cubic `coeffs`).
+    pub fn from_inner_outer(
+        inner_mm: f64,
+        outer_mm: f64,
+        sectors: u64,
+        coeffs: [f64; 3],
+        lba0_psn: u32,
+        cb_nm: f64,
+        theta0_turns: f64,
+    ) -> Result<Self, String> {
+        if !(outer_mm > inner_mm && inner_mm > 0.0) {
+            return Err("need outer radius > inner radius > 0".into());
+        }
+        let length = (sectors as f64 / 32.0) * RUB_CBS as f64 * cb_nm * 1e-6;
+        let has_poly = coeffs.iter().any(|&v| v != 0.0);
+        let mut g = Geometry {
+            r0_mm: inner_mm,
+            track_pitch_um: 1.0,
+            cb_nm,
+            theta0_turns,
+            pitch_poly: if has_poly { Some(coeffs) } else { None },
+            poly_r_in_mm: if has_poly { inner_mm } else { 0.0 },
+            poly_r_out_mm: if has_poly { outer_mm } else { 0.0 },
+            table: OnceLock::new(),
+        };
+        for i in 0..=1000 {
+            let r = inner_mm + (outer_mm - inner_mm) * (i as f64 / 1000.0);
+            if g.pitch_mm(r) <= 0.0 {
+                return Err("pitch profile is not positive between the two radii".into());
+            }
+        }
+        let unit = g.x_of_radius(outer_mm) * (cb_nm * 1e-6);
+        g.track_pitch_um = unit / length;
+        g.table = OnceLock::new();
+        let off = zone_offset(lba0_psn)?;
+        if off > 0 {
+            let g_back = Geometry {
+                r0_mm: inner_mm - 2.0,
+                track_pitch_um: g.track_pitch_um,
+                cb_nm,
+                theta0_turns,
+                pitch_poly: g.pitch_poly,
+                poly_r_in_mm: g.poly_r_in_mm,
+                poly_r_out_mm: g.poly_r_out_mm,
+                table: OnceLock::new(),
+            };
+            let x_in = g_back.x_of_radius(inner_mm);
+            g.r0_mm = g_back.radius_mm(x_in - (off * RUB_CBS as u64) as f64);
+            g.table = OnceLock::new();
+        }
+        Ok(g)
+    }
+    /// Key radii, turn count, and pitches for log output.
+    pub fn describe(&self, lba0_psn: u32, clusters: u64) -> Result<DiscDescription, String> {
+        let off = zone_offset(lba0_psn)?;
+        let r_a = self.radius_of_cluster(off as f64);
+        let r_b = self.radius_of_cluster((off + clusters) as f64);
+        let turns = self.turns(((off + clusters) as f64) * RUB_CBS as f64) - self.turns((off as f64) * RUB_CBS as f64);
+        Ok(DiscDescription {
+            r_lba0_mm: r_a,
+            r_end_mm: r_b,
+            turns,
+            pitch_in_um: self.pitch_mm(r_a) * 1e3,
+            pitch_out_um: self.pitch_mm(r_b) * 1e3,
+        })
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// How far (in turns) content placed at `r_mm` under `model` rotates on a disc with geometry `true_geo`.
+pub fn twist(model: &Geometry, true_geo: &Geometry, r_mm: &[f64]) -> Vec<f64> {
+    r_mm.iter()
+        .map(|&r| {
+            let x = model.x_of_radius(r);
+            (true_geo.turns(x) + true_geo.theta0_turns) - (model.turns(x) + model.theta0_turns)
+        })
+        .collect()
+}
+
+/// Solve a small symmetric positive-definite linear system `A x = b` (n <= 3) via Gaussian elimination with pivoting.
+fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, String> {
+    let n = b.len();
+    for i in 0..n {
+        let mut piv = i;
+        let mut best = a[i][i].abs();
+        for r in (i + 1)..n {
+            let v = a[r][i].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if best < 1e-30 {
+            return Err("singular Jacobian in fit_twist".into());
+        }
+        if piv != i {
+            a.swap(i, piv);
+            b.swap(i, piv);
+        }
+        let diag = a[i][i];
+        for r in (i + 1)..n {
+            let f = a[r][i] / diag;
+            a[r][i] = 0.0;
+            for c in (i + 1)..n {
+                a[r][c] -= f * a[i][c];
+            }
+            b[r] -= f * b[i];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut s = b[i];
+        for c in (i + 1)..n {
+            s -= a[i][c] * x[c];
+        }
+        x[i] = s / a[i][i];
+    }
+    Ok(x)
+}
+
+/// Fit `(inner_mm, outer_mm, coeffs, residuals_deg)` from index-ring spoke angle measurements.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_twist(
+    inner_mm: f64,
+    outer_mm: f64,
+    sectors: u64,
+    radii_mm: &[f64],
+    angles_deg: &[f64],
+    coeffs: [f64; 3],
+    lba0_psn: u32,
+    cb_nm: f64,
+    fit_linear: bool,
+) -> Result<(f64, f64, [f64; 3], Vec<f64>), String> {
+    if radii_mm.len() != angles_deg.len() {
+        return Err("radii_mm and angles_deg must have the same length".into());
+    }
+    let npar = if fit_linear { 3 } else { 2 };
+    if radii_mm.len() < npar + 1 {
+        return Err(format!("need at least {} rings", npar + 1));
+    }
+    let m = radii_mm.len() - 1;
+    let meas0 = angles_deg[0] / 360.0;
+    let meas: Vec<f64> = angles_deg.iter().map(|&a| a / 360.0 - meas0).collect();
+    let model = Geometry::from_inner_outer(inner_mm, outer_mm, sectors, coeffs, lba0_psn, cb_nm, 0.0)?;
+    let x: Vec<f64> = radii_mm.iter().map(|&r| model.x_of_radius(r)).collect();
+    let base_turns: Vec<f64> = x.iter().map(|&xi| model.turns(xi)).collect();
+
+    let predicted = |p: &[f64]| -> Result<Vec<f64>, String> {
+        let c = [coeffs[0] + if fit_linear { p[2] } else { 0.0 }, coeffs[1], coeffs[2]];
+        let g = Geometry::from_inner_outer(inner_mm + p[0], outer_mm + p[1], sectors, c, lba0_psn, cb_nm, 0.0)?;
+        let t: Vec<f64> = x.iter().zip(base_turns.iter()).map(|(&xi, &bt)| g.turns(xi) - bt).collect();
+        let t0 = t[0];
+        Ok(t.into_iter().map(|v| v - t0).collect())
+    };
+
+    let scale = [1e-6, 1e-6, 1e-7];
+    let mut p = vec![0.0; npar];
+    for _ in 0..30 {
+        let pred = predicted(&p)?;
+        let res: Vec<f64> = pred.iter().zip(meas.iter()).map(|(&pr, &me)| pr - me).collect();
+        // jac[row][col] for rows 1..=m, cols 0..npar
+        let mut jac = vec![vec![0.0; npar]; m];
+        for k in 0..npar {
+            let mut pk = p.clone();
+            pk[k] += scale[k];
+            let prk = predicted(&pk)?;
+            for r in 0..m {
+                jac[r][k] = (prk[r + 1] - pred[r + 1]) / scale[k];
+            }
+        }
+        // Normal equations (J^T J) step = -J^T res
+        let mut ata = vec![vec![0.0; npar]; npar];
+        let mut atb = vec![0.0; npar];
+        for i in 0..npar {
+            for r in 0..m {
+                atb[i] -= jac[r][i] * res[r + 1];
+                for j in 0..npar {
+                    ata[i][j] += jac[r][i] * jac[r][j];
+                }
+            }
+        }
+        let step = solve_linear(ata, atb)?;
+        let mut max_step = 0.0f64;
+        for k in 0..npar {
+            p[k] += step[k];
+            max_step = max_step.max(step[k].abs());
+        }
+        if max_step < 1e-12 {
+            break;
+        }
+    }
+    let pred = predicted(&p)?;
+    let res_deg: Vec<f64> = pred.iter().zip(meas.iter()).map(|(&pr, &me)| (pr - me) * 360.0).collect();
+    let c = [coeffs[0] + if fit_linear { p[2] } else { 0.0 }, coeffs[1], coeffs[2]];
+    Ok((inner_mm + p[0], outer_mm + p[1], c, res_deg))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pattern {
     pub name: String,
     /// nominal grating period in channel bits
@@ -184,7 +467,7 @@ fn d_zone_um() -> f64 {
     50.0
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhaseModel {
     /// radial width (um) of the zones inside which the number of grating lines
     /// per revolution is constant (lines are exactly radial inside a zone)
@@ -514,5 +797,97 @@ impl MixMap {
             }
         }
         nk - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CUBIC: [f64; 3] = [-3.9e-5, 7.0e-5, -4.7e-5];
+
+    #[test]
+    fn test_media_layouts() {
+        let nom = Geometry::nominal();
+        let r = nom.describe(Media::BdR.lba0_psn(), Media::BdR.clusters()).unwrap();
+        assert!((r.r_lba0_mm - 24.0).abs() < 1e-12);
+        assert!((r.r_end_mm - 58.0).abs() < 2e-5);
+        let e = nom.describe(Media::BdRe.lba0_psn(), Media::BdRe.clusters()).unwrap();
+        assert!((e.r_lba0_mm - 24.615150).abs() < 1e-6);
+        assert!((e.r_end_mm - 57.482056).abs() < 1e-6);
+        assert_eq!(Media::BdRe.clusters() * 32, 11_826_176);
+        assert_eq!(Media::BdRe.lba0_psn(), 0x120000);
+    }
+
+    #[test]
+    fn test_preset_conversion() {
+        let g =
+            Geometry::from_inner_outer(24.6025323062103, 58.246001370414724, 12_219_392, [0.0; 3], 0x120000, 74.5, 0.0)
+                .unwrap();
+        assert!((g.track_pitch_um - 0.319921268502).abs() < 1e-11);
+        assert!((g.r0_mm - 23.987211906997).abs() < 1e-10);
+        let d = g.describe(Media::BdRe.lba0_psn(), Media::BdRe.clusters()).unwrap();
+        assert!((d.r_lba0_mm - 24.6025323062103).abs() < 1e-10);
+        assert!((d.r_end_mm - 57.470878653639).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_preset_endpoints_with_pitch_profile() {
+        for lba0 in [0x100000u32, 0x120000] {
+            let off = zone_offset(lba0).unwrap();
+            let g = Geometry::from_inner_outer(24.1, 57.9, 12_219_392, CUBIC, lba0, 74.5, 0.0).unwrap();
+            assert!((g.radius_of_cluster(off as f64) - 24.1).abs() < 1e-9);
+            assert!((g.radius_of_cluster((off + 12_219_392 / 32) as f64) - 57.9).abs() < 1e-9);
+            for i in 0..50 {
+                let r = 24.1 + (57.9 - 24.1) * (i as f64 / 49.0);
+                assert!(g.pitch_mm(r) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_table_agrees_with_closed_form_and_inverts() {
+        let sp = Geometry::nominal();
+        let tab = Geometry {
+            pitch_poly: Some([1e-300, 0.0, 0.0]),
+            poly_r_in_mm: 24.0,
+            poly_r_out_mm: 58.0,
+            table: OnceLock::new(),
+            ..sp.clone()
+        };
+        let x_max = 381_856.0 * RUB_CBS as f64;
+        for i in 0..=400 {
+            let x = x_max * (i as f64 / 400.0);
+            assert!((tab.turns(x) - sp.turns(x)).abs() < 1e-8);
+            assert!((tab.radius_mm(x) - sp.radius_mm(x)).abs() < 1e-11);
+        }
+        let cub = Geometry::from_inner_outer(24.0, 58.0, 12_219_392, CUBIC, 0x100000, 74.5, 0.0).unwrap();
+        for s in [&sp, &tab, &cub] {
+            for i in 0..=200 {
+                let x = x_max * (i as f64 / 200.0);
+                assert!((s.x_of_turns(s.turns(x)) - x).abs() < 1e-3);
+                assert!((s.x_of_radius(s.radius_mm(x)) - x).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn test_twist_fit_recovers_the_spiral() {
+        let (mi, mo, sec) = (24.6025323, 58.2460014, 12_219_392u64);
+        let (ti, to) = (mi + 40e-6, mo - 25e-6);
+        let gm = Geometry::from_inner_outer(mi, mo, sec, [0.0; 3], 0x120000, 74.5, 0.0).unwrap();
+        let gt = Geometry::from_inner_outer(ti, to, sec, [0.0; 3], 0x120000, 74.5, 0.0).unwrap();
+        let rings = [24.9, 33.5, 42.1, 51.9, 56.8];
+        let t = twist(&gm, &gt, &rings);
+        let max_dt = t.iter().map(|&v| (v - t[0]).abs()).fold(0.0f64, f64::max);
+        assert!(0.02 < max_dt && max_dt < 0.5);
+        let angles: Vec<f64> = t.iter().map(|&v| ((v - t[0]) * 360.0).round()).collect();
+        let (inner, outer, _c, res) = fit_twist(mi, mo, sec, &rings, &angles, [0.0; 3], 0x120000, 74.5, false).unwrap();
+        assert!(res.iter().map(|v| v.abs()).fold(0.0f64, f64::max) < 1.0);
+        let gf = Geometry::from_inner_outer(inner, outer, sec, [0.0; 3], 0x120000, 74.5, 0.0).unwrap();
+        let rs: Vec<f64> = (0..200).map(|i| 24.7 + (57.4 - 24.7) * (i as f64 / 199.0)).collect();
+        let left = twist(&gf, &gt, &rs);
+        let max_left = left.iter().map(|&v| (v - left[0]).abs()).fold(0.0f64, f64::max);
+        assert!(max_left < 0.01, "max_left={max_left}");
     }
 }

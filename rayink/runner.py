@@ -8,13 +8,13 @@ from .ref.bdconst import *
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("RAYINK_CORE_BIN") or os.path.join(
-    ROOT, "core", "target", "release", "rayink-core" + (".exe" if os.name == "nt" else "")
+    ROOT, "target", "release", "rayink-core" + (".exe" if os.name == "nt" else "")
 )
 VGPU_BIN = os.environ.get("RAYINK_VGPU_BIN") or os.path.join(
-    ROOT, "core", "target", "release", "vgpu" + (".exe" if os.name == "nt" else "")
+    ROOT, "target", "release", "vgpu" + (".exe" if os.name == "nt" else "")
 )
 GPUGEN_BIN = os.environ.get("RAYINK_GPUGEN_BIN") or os.path.join(
-    ROOT, "core", "target", "release", "gpugen" + (".exe" if os.name == "nt" else "")
+    ROOT, "target", "release", "gpugen" + (".exe" if os.name == "nt" else "")
 )
 TMP_DIR = os.path.join(ROOT, "out", "tmp")
 
@@ -25,7 +25,7 @@ def ensure_built():
     if not os.path.exists(BIN):
         os.makedirs(TMP_DIR, exist_ok=True)
         env = dict(os.environ, TEMP=TMP_DIR, TMP=TMP_DIR, TMPDIR=TMP_DIR)
-        subprocess.check_call(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "core"), env=env)
+        subprocess.check_call(["cargo", "build", "--release", "-p", "rayink-core"], cwd=ROOT, env=env)
 
 
 def _run(cmd, job, extra=(), quiet=False):

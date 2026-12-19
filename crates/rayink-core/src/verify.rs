@@ -246,15 +246,33 @@ pub struct VerifyStats {
     pub seconds: f64,
 }
 
-/// Verify a generated image. If `acc_path` is given, a polar accumulation map is written:
-/// f32 [nr][nt][K][2] (sum of complex amplitudes) followed by f32 [nr][nt][K] (channel bits per pattern).
-pub fn verify(
+/// In-memory polar accumulation map returned by `verify_mem` / `gpu::verify_gpu`.
+/// `acc`: `[nr][nt][k][2]` (interleaved re, im); `n`: `[nr][nt][k]` (channel bits per pattern).
+#[derive(Clone, Debug)]
+pub struct AccGrid {
+    pub nr: usize,
+    pub nt: usize,
+    pub k: usize,
+    pub acc: Vec<f32>,
+    pub n: Vec<f32>,
+}
+
+/// Complete verification result with optional in-memory accumulation grid and dumped levels.
+#[derive(Debug)]
+pub struct VerifyOutput {
+    pub stats: VerifyStats,
+    pub acc: Option<AccGrid>,
+    pub levels: Option<Vec<i8>>,
+}
+
+/// Verify a generated image in memory without writing temporary `.acc` or `.lv` files.
+pub fn verify_mem(
     job: &Job,
     variants_every: u64,
-    acc: Option<(&str, usize, usize, f64, f64)>,
-    dump: Option<(&str, u64, u64)>,
+    acc: Option<(usize, usize, f64, f64)>,
+    dump_range: Option<(u64, u64)>,
     progress: bool,
-) -> VerifyStats {
+) -> VerifyOutput {
     prof::init();
     let t0 = std::time::Instant::now();
     let map = job.load_map();
@@ -294,16 +312,16 @@ pub fn verify(
     let mut sum_bound = vec![0f64; k];
     let mut ncbs = vec![0u64; k];
     let mut ncbs_all = vec![0u64; k];
-    let (nr, nt) = acc.map(|a| (a.1, a.2)).unwrap_or((0, 0));
+    let (nr, nt) = acc.map(|a| (a.0, a.1)).unwrap_or((0, 0));
     let mut accmap = vec![0f32; nr * nt * k * 2];
     let mut accn = vec![0f32; nr * nt * k];
-    let (r_in, r_out) = acc.map(|a| (a.3, a.4)).unwrap_or((21.0, 59.0));
+    let (r_in, r_out) = acc.map(|a| (a.2, a.3)).unwrap_or((21.0, 59.0));
     let chunk = 64usize.max(rayon::current_num_threads() * 4) as u64;
     let mut done = 0u64;
     // The state before the very first cluster is an assumption of the generator (the drive
     // starts a recording with a run-in); take it from the sidecar when present.
     let mut carry: Option<ChanState> = Some(hint(0).unwrap_or_else(pp17::initial_state));
-    let mut dump_file = dump.map(|d| (std::fs::File::create(d.0).unwrap(), d.1, d.2));
+    let mut dumped: Option<Vec<i8>> = dump_range.map(|(_, dn)| Vec::with_capacity(dn as usize * RUB_CBS));
     while done < job.clusters {
         let n = chunk.min(job.clusters - done);
         let first = job.first_cluster + done;
@@ -375,27 +393,23 @@ pub fn verify(
                 }
             }
         }
-        if let Some((file, d0, dn)) = dump_file.as_mut() {
+        if let (Some(buf), Some((d0, dn))) = (dumped.as_mut(), dump_range) {
             // raw written levels (i8) of selected clusters, for spectral analysis
             for i in 0..n {
                 let ci = done + i;
-                if ci >= *d0 && ci < *d0 + *dn {
+                if ci >= d0 && ci < d0 + dn {
                     let u = &data[i as usize * CLUSTER_USER..(i as usize + 1) * CLUSTER_USER];
                     let mut st = recs[i as usize].start; // the state this cluster really started from
                     let lv0 = st.level;
                     let mut cbs = Vec::new();
                     encode_cluster(job, first + i, u, &mut st, &job.strategy.strategy(), &link, &mut cbs);
                     let mut lv = lv0;
-                    let bytes: Vec<u8> = cbs
-                        .iter()
-                        .map(|&b| {
-                            if b != 0 {
-                                lv = -lv;
-                            }
-                            lv as u8
-                        })
-                        .collect();
-                    file.write_all(&bytes).unwrap();
+                    for &b in &cbs {
+                        if b != 0 {
+                            lv = -lv;
+                        }
+                        buf.push(lv);
+                    }
                 }
             }
         }
@@ -422,16 +436,37 @@ pub fn verify(
             },
         });
     }
-    if let Some((path, _, _, _, _)) = acc {
-        let mut f = std::fs::File::create(path).unwrap();
-        let b1: Vec<u8> = accmap.iter().flat_map(|x| x.to_le_bytes()).collect();
-        f.write_all(&b1).unwrap();
-        let b2: Vec<u8> = accn.iter().flat_map(|x| x.to_le_bytes()).collect();
-        f.write_all(&b2).unwrap();
-    }
     stats.seconds = t0.elapsed().as_secs_f64();
     prof::dump();
-    stats
+    VerifyOutput {
+        stats,
+        acc: if nr > 0 { Some(AccGrid { nr, nt, k, acc: accmap, n: accn }) } else { None },
+        levels: dumped,
+    }
+}
+
+/// Verify a generated image. If `acc` is given, a polar accumulation map is written:
+/// f32 [nr][nt][K][2] (sum of complex amplitudes) followed by f32 [nr][nt][K] (channel bits per pattern).
+pub fn verify(
+    job: &Job,
+    variants_every: u64,
+    acc: Option<(&str, usize, usize, f64, f64)>,
+    dump: Option<(&str, u64, u64)>,
+    progress: bool,
+) -> VerifyStats {
+    let out = verify_mem(job, variants_every, acc.map(|a| (a.1, a.2, a.3, a.4)), dump.map(|d| (d.1, d.2)), progress);
+    if let (Some((path, _, _, _, _)), Some(grid)) = (acc, out.acc) {
+        let mut f = std::fs::File::create(path).unwrap();
+        let b1: Vec<u8> = grid.acc.iter().flat_map(|x| x.to_le_bytes()).collect();
+        f.write_all(&b1).unwrap();
+        let b2: Vec<u8> = grid.n.iter().flat_map(|x| x.to_le_bytes()).collect();
+        f.write_all(&b2).unwrap();
+    }
+    if let (Some((path, _, _)), Some(levels)) = (dump, out.levels) {
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(levels.as_ptr() as *const u8, levels.len()) };
+        std::fs::write(path, bytes).unwrap();
+    }
+    out.stats
 }
 
 fn deposit_acc_span(

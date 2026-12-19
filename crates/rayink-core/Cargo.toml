@@ -2,27 +2,21 @@
 name = "rayink-core"
 version = "0.1.0"
 edition = "2021"
-description = "Blu-ray channel model (ECC, 17PP, greedy DC control) and DC-locked grating solver for RayInk"
+description = "Blu-ray channel model (ECC, 17PP, greedy DC control), DC-locked grating solver, spiral geometry, diffraction optics, and optional in-process CUDA acceleration for RayInk"
 license = "MIT"
 repository = "https://github.com/rvalue/RayInk"
 publish = false
 
 [lib]
 name = "rayink_core"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "rayink-core"
-path = "src/main.rs"
+path = "src/bin/rayink-core.rs"
 
 [dependencies]
 rayon = "1"
+realfft = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[profile.release]
-opt-level = 3
-debug = false
-lto = "thin"
-codegen-units = 4
-panic = "unwind"

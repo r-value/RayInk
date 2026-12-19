@@ -7,26 +7,6 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-fn apply_fast_preset(job: &mut gen::Job) {
-    if job.phase.block_jitter > 0.0 && job.phase.block_phi_bins == 0 && job.phase.mode == "free" {
-        job.phase.block_phi_bins = 8;
-    }
-    job.lock.keep = 4;
-    job.lock.tkeep = 4;
-    job.lock.beam = 3.0;
-    job.lock.beam_in = 0.0;
-    job.lock.bis_suffix = true;
-    job.lock.super_block = true;
-    job.lock.bis_phi_bins = if job.phase.block_phi_bins > 0 { job.lock.phi_bins } else { 16 };
-    job.lock.split_phi_bins = 8;
-    if job.finish_mode == gen::FinishMode::Auto {
-        job.finish_mode = gen::FinishMode::Parallel;
-    }
-    if job.batch_clusters == 0 {
-        job.batch_clusters = 1024;
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -42,7 +22,7 @@ fn main() {
             for a in &args[3..] {
                 match a.as_str() {
                     "--bis-suffix" => job.lock.bis_suffix = true,
-                    "--fast" => apply_fast_preset(&mut job),
+                    "--fast" => gen::apply_fast_preset(&mut job),
                     _ => usage(),
                 }
             }

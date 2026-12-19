@@ -1,18 +1,6 @@
-pub mod block;
-pub mod consts;
-pub mod dump;
-pub mod ecc;
-pub mod gen;
-pub mod geom;
-pub mod gf;
-pub mod plan;
-pub mod pp17;
-pub mod prof;
-pub mod trellis;
-pub mod verify;
-
-use consts::*;
-use pp17::*;
+use rayink_core::consts::*;
+use rayink_core::pp17::*;
+use rayink_core::{block, ecc, plan, trellis};
 
 /// C ABI: standard encoding of one cluster. rows_out: 496*155 bytes.
 #[no_mangle]

@@ -13,7 +13,7 @@ elif sys.platform == "darwin":
     _LIB_NAME = "librayink_core.dylib"
 else:
     _LIB_NAME = "librayink_core.so"
-_LIB_PATH = os.environ.get("RAYINK_CORE_LIB") or os.path.join(_ROOT, "core", "target", "release", _LIB_NAME)
+_LIB_PATH = os.environ.get("RAYINK_CORE_LIB") or os.path.join(_ROOT, "target", "release", _LIB_NAME)
 _lib = None
 
 CRITERIA = {"end": 0, "pre": 1, "peak": 2, "sumsq": 3}
@@ -27,7 +27,7 @@ ALL_STRATEGIES = [(c, p) for c in ("end", "pre", "peak", "sumsq") for p in (0, 1
 
 
 def build():
-    subprocess.check_call(["cargo", "build", "--release"], cwd=os.path.join(_ROOT, "core"))
+    subprocess.check_call(["cargo", "build", "--release", "-p", "rayink-ffi"], cwd=_ROOT)
 
 
 def lib():

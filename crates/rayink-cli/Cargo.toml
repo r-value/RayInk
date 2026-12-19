@@ -1,0 +1,16 @@
+[package]
+name = "rayink-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Unified RayInk CLI: paint full-color or monochrome diffraction artwork onto standard Blu-ray discs"
+license = "MIT"
+repository = "https://github.com/rvalue/RayInk"
+publish = false
+
+[[bin]]
+name = "rayink"
+path = "src/main.rs"
+
+[dependencies]
+rayink-core = { path = "../rayink-core" }
+rayink-udf = { path = "../rayink-udf" }

@@ -54,7 +54,7 @@ fn d_psn() -> u32 {
     0x100000
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LockSpec {
     #[serde(default = "d_gm")]
     pub g_m: i32,
@@ -126,9 +126,46 @@ impl LockSpec {
         let s = -(self.g_m | 1);
         BState { prev: 1, level: 1, a: 1, fl: 0, rds: (s - 1) as i16, m2: (2 * s) as i16 }
     }
+    /// Recommended CPU fast-mode lock preset (~20x faster, ~2.7 min/25 GB on 16T,
+    /// -0.18% weighted diffraction efficiency, 0/16 variant diffs).
+    pub fn fast(g_m: i32, snapped: bool) -> Self {
+        LockSpec {
+            g_m,
+            keep: 4,
+            tkeep: 4,
+            beam: 3.0,
+            beam_in: 0.0,
+            bis_suffix: true,
+            bis_phi_bins: if snapped { 128 } else { 16 },
+            super_block: true,
+            split_phi_bins: 8,
+            ..Default::default()
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Apply the canonical CPU `--fast` preset to a `Job` in-place (single source of truth).
+pub fn apply_fast_preset(job: &mut Job) {
+    if job.phase.block_jitter > 0.0 && job.phase.block_phi_bins == 0 && job.phase.mode == "free" {
+        job.phase.block_phi_bins = 8;
+    }
+    job.lock.keep = 4;
+    job.lock.tkeep = 4;
+    job.lock.beam = 3.0;
+    job.lock.beam_in = 0.0;
+    job.lock.bis_suffix = true;
+    job.lock.super_block = true;
+    job.lock.bis_phi_bins = if job.phase.block_phi_bins > 0 { job.lock.phi_bins } else { 16 };
+    job.lock.split_phi_bins = 8;
+    if job.finish_mode == FinishMode::Auto {
+        job.finish_mode = FinishMode::Parallel;
+    }
+    if job.batch_clusters == 0 {
+        job.batch_clusters = 1024;
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StrategySpec {
     #[serde(default)]
     pub criterion: String,
@@ -157,7 +194,7 @@ impl StrategySpec {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MapSpec {
     pub path: String,
     /// "" or "polar" (default): [nr][nt][K]; "polar-bit": packed 1-bit [nr][nt];
@@ -184,7 +221,7 @@ pub struct MapSpec {
     pub rotate_turns: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FinishMode {
     #[default]
@@ -193,7 +230,7 @@ pub enum FinishMode {
     Parallel,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub geometry: Geometry,
     /// PSN of the first sector of the image (0x100000 on a BD-R without spare areas)

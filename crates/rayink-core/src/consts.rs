@@ -31,6 +31,14 @@ pub const BIS_K: usize = 30;
 pub const BIS_CW: usize = 24;
 pub const BIS_BYTE_POS: [usize; 3] = [38, 77, 116];
 
+// Nominal 25 GB single-layer geometry & addressing constants
+pub const CHANNEL_BIT_NM: f64 = 74.5;
+pub const TRACK_PITCH_NM: f64 = 320.0;
+pub const DATA_ZONE_R0_MM: f64 = 24.0;
+pub const DATA_ZONE_R1_MM: f64 = 58.0;
+pub const DATA_ZONE_FIRST_PSN: u32 = 0x100000;
+pub const USER_CLUSTERS_25GB: u64 = 381_856;
+
 /// index (inside the 1268-bit modulator stream of a frame) of DC bit j
 #[inline]
 pub const fn dc_pos(j: usize) -> usize {

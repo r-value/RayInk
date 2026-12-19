@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/rayink-core",
+    "crates/rayink-udf",
+    "crates/rayink-cli",
+    "crates/rayink-ffi",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 4
+panic = "unwind"

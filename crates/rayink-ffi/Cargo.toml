@@ -1,0 +1,15 @@
+[package]
+name = "rayink-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Dev/test-only C ABI wrapper exposing rayink-core for Python specification cross-checks"
+license = "MIT"
+repository = "https://github.com/rvalue/RayInk"
+publish = false
+
+[lib]
+name = "rayink_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+rayink-core = { path = "../rayink-core" }

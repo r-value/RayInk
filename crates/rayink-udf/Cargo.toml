@@ -1,0 +1,12 @@
+[package]
+name = "rayink-udf"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust UDF 2.01 (ECMA-167) builder, hybrid disc planner, and verifier for RayInk"
+license = "MIT"
+repository = "https://github.com/rvalue/RayInk"
+publish = false
+
+[dependencies]
+rayink-core = { path = "../rayink-core" }
+serde = { version = "1", features = ["derive"] }

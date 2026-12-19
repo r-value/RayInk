@@ -9,7 +9,9 @@ __pycache__/
 build/
 dist/
 core/target/
+target/
 /result
+pytest-of-*/
 
 # Generated user-data images, previews, calibration cache, temporary scratch (can be tens of GB)
 out/
