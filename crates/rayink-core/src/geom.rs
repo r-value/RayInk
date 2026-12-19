@@ -511,6 +511,22 @@ pub struct PhaseModel {
     pub seed: u64,
 }
 
+impl Default for PhaseModel {
+    fn default() -> Self {
+        Self {
+            zone_um: d_zone_um(),
+            mode: String::new(),
+            track_jitter: 0.0,
+            chirp: 0.0,
+            frame_jitter: 0.0,
+            block_jitter: 0.0,
+            block_group: 0,
+            block_phi_bins: 0,
+            seed: 0,
+        }
+    }
+}
+
 #[inline]
 fn hash64(mut x: u64) -> u64 {
     x ^= x >> 33;
