@@ -1,5 +1,5 @@
 {
-  description = "RayInk Blu-ray diffraction artwork tools";
+  description = "RayInk Blu-ray diffraction artwork CLI (pure Rust)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -26,10 +26,7 @@
       );
 
       packages = forSystems (system: {
-        inherit (self.legacyPackages.${system})
-          rayink
-          rayink-core
-          ;
+        inherit (self.legacyPackages.${system}) rayink;
         default = self.legacyPackages.${system}.rayink;
       });
     };

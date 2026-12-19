@@ -6,7 +6,7 @@ import sys
 import numpy as np
 from .ref.bdconst import *
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.name == "nt":
     _LIB_NAME = "rayink_core.dll"
 elif sys.platform == "darwin":

@@ -358,8 +358,8 @@ def cmd_arcs(a):
     frames 432..495, and the linking area) of neighbouring tracks lie at the same azimuth: N thin dark arcs.
     Their radius, azimuth and length follow from the format and the geometry alone, so they test both."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from rayink import geometry
-    from rayink.ref.bdconst import FRAME_CBS, RUB_CBS, RUN_IN_CBS
+    from rayink_dev import geometry
+    from rayink_dev.ref.bdconst import FRAME_CBS, RUB_CBS, RUN_IN_CBS
     v = [float(t) for t in a.inner_outer.split(",")]
     geo = geometry.from_inner_outer(v[0], v[1], int(v[2]), tuple(v[3:]) or (0.0, 0.0, 0.0), geometry.MEDIA[a.media]["lba0_psn"])
     sp = geometry.Spiral(geo)

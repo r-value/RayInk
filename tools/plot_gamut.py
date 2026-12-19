@@ -8,7 +8,7 @@ import os
 import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from rayink import optics as o
+from rayink_dev import optics as o
 
 def main(cal_path, out, K=0.60):
     cal = json.load(open(cal_path))

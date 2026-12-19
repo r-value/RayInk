@@ -26,7 +26,7 @@ Generation scales linearly with cluster count: rendering a smaller radial band (
 
 ## 2. CPU Solver Architecture & Optimizations
 
-The Rust solver (`core/src/block.rs`, `core/src/plan.rs`, `core/src/gen.rs`) achieves ~2.6× speedup over the initial implementation while producing **bit-identical** output:
+The Rust solver (`crates/rayink-core/src/block.rs`, `crates/rayink-core/src/plan.rs`, `crates/rayink-core/src/gen.rs`) achieves ~2.6× speedup over the initial implementation while producing **bit-identical** output:
 
 1. **Precomputed 17PP Transition Tables**: All 128 parser state classes `(prev, level, a, need, fl)` and RDS bound checks are precomputed into bitmasks (`CLASSMASK`, `W_BASE`, `W_END`). Each Viterbi state transition reduces to a bitmask intersection and table lookup (~8–10 instructions).
 2. **L1-Resident Compact `BlockSolver` & Generation-Stamped `EndDedup`**: Folds `rds_max <= 12` DP states into 26 reachable classes × 13 parity-locked RDS entries (`338` states/layer, ~21 KiB 8-slot ring fitting in L1d) with a 1,024-slot generation-stamped end-state dedup table (automatically falling back to the wide `2¹⁴` solver for `rds_max > 12` bridge blocks).
@@ -89,7 +89,7 @@ Summary of known trade-offs in `--fast` mode:
 Set `RAYINK_PROF=1` to print per-stage timings to stderr during generation or verification:
 
 ```bash
-RAYINK_PROF=1 core/target/release/rayink-core gen out/art.img.job.json
+RAYINK_PROF=1 target/release/rayink generate --testcard --out out/art.img
 ```
 
 Typical CPU time breakdown during generation:
@@ -106,20 +106,20 @@ Default solver parameters (`keep = 24`, `tkeep = 12`, `beam_in = 5.0`, `g_m = 3`
 
 ## 3. Optional CUDA Generation & Verification Accelerators
 
-### CUDA Generator (`rayink generate --gpu` / `gpugen`)
+### CUDA Generator (`rayink generate --gpu`, in-process)
 
-To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`, `--sub-blocks 1`, including `--mono` and `--binary`), `core/src/bin/gpugen.rs` and `cuda/gpugen.cu` restructure `plan_range` and `Finisher` for GPU execution:
+To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`, `--sub-blocks 1`, including `--mono` and `--binary`), `crates/rayink-core/src/gpu.rs` loads `rayink_gpugen.{dll,so}` (`cuda/gpugen.cu`) in-process inside `rayink` and restructures `plan_range` and `Finisher` for GPU execution:
 
 - **Spaced Warmup & Read-Only VRAM Memo Table**: Warms up 256 spaced clusters on CPU (~134k entries, ~32 MB VRAM) and runs `memo_span_kernel` with 1 warp per cluster and shared-memory Top-24 merging (~2,320 clusters/s across the 93.7% memo-hit blocks; ~0.14% miss fallback).
 - **234-State Shared-Memory Pull-DP (`direct_bis_kernel`)**: Folds the 17PP parser state space down to 18 reachable classes × 13 parity-locked RDS values (`234` states/layer) with 9-group source-state max collapse, running exact in-block trellis (`beam_in = 0.0`) with parallel traceback and `b_clean - beam` filtered inline robustness repair (`0` differing bits across all 16 drive variants on 2,048 real-artwork clusters).
 - **Opt-In BIS Suffix Memo (`--bis-suffix` / `--gpu-bis-suffix`)**: Off by default. Precomputes an SoA suffix table (`SuffixKey` + `SuffixPayload`, `0.31 s` once for 4 period bins) after the BIS byte's last fixed bit (`L_split ∈ {9, 7, 6}`), trimming BIS Pull-DP from 23 layers to a 6–9 layer prefix (`direct_bis_kernel` drops from `2,448 ms` to `1,482 ms` per 1024 clusters; extrapolated 25 GB disc drops from `24.5 min` to `18.3 min`, `0/16` variant bit diffs, and `amp_coherent` within `≤ 0.10%` of default GPU), with automatic fallback to exact 23-layer DP whenever uncached or unrepaired.
 - **Refactored 3-Stage `Finisher`**: Overlaps GPU batch solving with parallel CPU baseline ECC (`solve_user` + `ecc_cluster`), then runs a serial finisher with a 16-bin phase-aware cached 20-byte frame-0 bridge, GF(2) delta ECC (`apply_bridge_delta`, touching only 5 sectors), and an allocation-free codeword-step tail modulator.
 
-### CUDA Verifier (`rayink verify --gpu` / `vgpu`)
+### CUDA Verifier (`rayink verify --gpu`, in-process)
 
 Unlike generation, **verification** is embarrassingly parallel across clusters: every cluster is verified independently from its starting channel state recorded in `<image>.states` (supports color, `--mono`, and `--binary` jobs at `--sub-blocks 1`; jobs with `--sub-blocks > 1` must be verified on CPU).
 
-- **CPU producer (`core/src/bin/vgpu.rs`)**: Reads 8192-cluster batches, computes ECC rows and per-block target phases in parallel via Rayon, and overlaps preparation with GPU execution via a double-buffered channel.
+- **CPU producer (`crates/rayink-core/src/gpu.rs`)**: Reads 8192-cluster batches, computes ECC rows and per-block target phases in parallel via Rayon, and overlaps preparation with GPU execution via a double-buffered channel.
 - **GPU consumer (`cuda/vverify.cu`)**: Runs two separate kernels (`vverify_kernel` for 17PP encoding + coherent amplitude + RDS/run-length stats + polar preview accumulation, and `vverify_variants_kernel` for the 16 greedy DC drive variants).
 - **Accuracy**: Matches CPU verification on chain breaks (0), RDS range, run-length histogram, and all 16 variant bit counts; coherent amplitudes agree within `≤ 2 × 10⁻⁶` (f32 accumulation).
 

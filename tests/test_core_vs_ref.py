@@ -1,8 +1,8 @@
 """Rust core must agree bit-for-bit with the Python reference."""
 import numpy as np, time
-from rayink import core
-from rayink.ref import bdecc, pp17
-from rayink.ref.bdconst import *
+from rayink_dev import core
+from rayink_dev.ref import bdecc, pp17
+from rayink_dev.ref.bdconst import *
 
 def test_ecc():
     rng = np.random.default_rng(5)

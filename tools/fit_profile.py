@@ -28,7 +28,7 @@ import sys
 
 import numpy as np
 
-from rayink import optics, profile
+from rayink_dev import optics, profile
 
 
 def main(argv=None):

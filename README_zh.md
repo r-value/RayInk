@@ -52,23 +52,21 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 ### 环境依赖
 
 - **Rust** 工具链（`cargo`，stable）
-- **Python 3.10+**（`numpy`、`pillow`）
 - **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **必需**，用于对目标盘片批次做螺旋线几何校准（也可用于 BD-RE 裸写刻录）
-- *（可选）* NVIDIA CUDA Toolkit（`nvcc`），用于 GPU 加速生成与验收
+- *（可选）* NVIDIA CUDA Toolkit（`nvcc`），用于进程内 GPU 加速生成与验收（`--gpu`）
+- *（可选，仅开发）* **Python 3.10+**（`numpy`、`pillow`），用于参考规范对拍测试（`python/rayink_dev/`）和绘图/拟合脚本（`tools/`）
 
 ### 1. 构建与安装
 
 ```bash
-# 编译 Rust 核心（CLI 与动态库）
-cargo build --release --manifest-path core/Cargo.toml
+# 编译纯 Rust CLI 二进制（target/release/rayink）
+cargo build --release -p rayink-cli
 
-# 创建虚拟环境并安装 RayInk
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
+# 或直接安装到 Cargo bin 目录
+cargo install --path crates/rayink-cli
 ```
 
-在 Linux/macOS 上也可直接使用 `make venv build`。
+在 Linux/macOS 上也可直接使用 `make build`。
 
 ### 2. 使用 DiscImageStudio 完成盘片几何校准（生成二维图案前必做）
 
@@ -208,12 +206,17 @@ RayInk 的编码链路与默认参数已通过全盘仿真及多次实盘刻录�
 ## 开发与测试
 
 ```bash
-# 运行完整自动化测试套件（Rust vs Python 参考实现逐位对拍、16 变体鲁棒性、几何、光学、测试卡）
-pytest
+# 运行完整 Rust 测试套件（core、UDF、CLI 库与端到端测试）
+cargo test --workspace --release
 
 # 代码格式与静态检查
-cargo fmt --manifest-path core/Cargo.toml --check
-ruff check rayink tests tools
+cargo fmt --check
+cargo clippy --workspace --all-targets
+
+# 可选：运行 Python 参考实现逐位对拍测试与开发脚本检查
+cargo build --release -p rayink-ffi
+pytest
+ruff check python tools tests
 ```
 
 ---

@@ -2,7 +2,7 @@
 conclusions rest on must come out of ideal patterns, without any encoder involved."""
 import numpy as np
 
-from rayink import view
+from rayink_dev import view
 
 P, CB, R_MM, TRACKS, SAMPLES = 12.0, 74.5, 30.0, 640, 32768
 RADII = R_MM + 0.00032 * (np.arange(TRACKS) - TRACKS // 2)

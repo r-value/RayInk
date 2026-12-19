@@ -52,28 +52,26 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 ### Prerequisites
 
 - **Rust** toolchain (`cargo`, stable)
-- **Python 3.10+** (`numpy`, `pillow`)
 - **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **required** for calibrating the spiral geometry of your target disc batch (and optionally for raw BD-RE writing)
-- *(Optional)* NVIDIA CUDA Toolkit (`nvcc`) for GPU-accelerated generation and verification
+- *(Optional)* NVIDIA CUDA Toolkit (`nvcc`) for in-process GPU-accelerated generation and verification (`--gpu`)
+- *(Optional, dev only)* **Python 3.10+** (`numpy`, `pillow`) for reference-spec cross-checks (`python/rayink_dev/`) and plotting/profiling scripts (`tools/`)
 
 ### 1. Build & Install
 
-With Nix flakes enabled (Linux or Apple Silicon macOS), run `nix build` and use `./result/bin/rayink` for the commands below. The package includes the Python CLI and its compiled Rust core.
+With Nix flakes enabled (Linux or Apple Silicon macOS), run `nix build` and use `./result/bin/rayink` for the commands below. The package builds the standalone pure-Rust `rayink` binary.
 
 ```bash
-# Build the Rust solver & shared library
-cargo build --release --manifest-path core/Cargo.toml
+# Build the pure-Rust CLI binary (target/release/rayink)
+cargo build --release -p rayink-cli
 
-# Create a virtual environment and install RayInk
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
+# Or install into Cargo's bin directory
+cargo install --path crates/rayink-cli
 ```
 
 Or on Linux/macOS with `make`:
 
 ```bash
-make venv build
+make build
 ```
 
 ### 2. Calibrate Disc Geometry with DiscImageStudio (Required for 2D Artwork)
@@ -214,12 +212,17 @@ RayInk's channel model and defaults have been validated across full-disc simulat
 ## Development & Testing
 
 ```bash
-# Run full test suite (Rust vs pure-Python reference, 16-variant robustness, geometry, optics, cards)
-pytest
+# Run the full Rust test suite (core, UDF, CLI library & E2E tests)
+cargo test --workspace --release
 
 # Check formatting and lint
-cargo fmt --manifest-path core/Cargo.toml --check
-ruff check rayink tests tools
+cargo fmt --check
+cargo clippy --workspace --all-targets
+
+# Optional: run Python reference-vs-Rust cross-checks and dev tools
+cargo build --release -p rayink-ffi
+pytest
+ruff check python tools tests
 ```
 
 ---

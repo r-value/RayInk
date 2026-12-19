@@ -11,10 +11,6 @@ publish = false
 name = "rayink_core"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "rayink-core"
-path = "src/bin/rayink-core.rs"
-
 [dependencies]
 rayon = "1"
 realfft = "3"

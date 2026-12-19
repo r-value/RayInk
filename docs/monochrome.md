@@ -175,7 +175,7 @@ rayink calchart --media bd-re --mono --out out/mono_cal.img \
 
 It contains 2 index rings, inner (`P`) and outer (`P2`) pure `L555` + `K` bands, and `25% / 50% / 75%` density steps (`D`) with 15°-step dark notches.
 
-- `rayink/profile.py` supports 2-pattern profiles (`fit_primaries`, `save_profile`, `load_profile`), and `rayink preview --mono --profile <profile.json>` loads them via `MonoMixer`.
+- `python/rayink_dev/profile.py` supports 2-pattern profiles (`fit_primaries`, `save_profile`, `load_profile`), and `rayink preview --mono --profile <profile.json>` loads them natively via `MonoMixer`.
 - Note that the standalone `tools/fit_profile.py` CLI script currently targets the 4-pattern RGB chart.
 
 ---

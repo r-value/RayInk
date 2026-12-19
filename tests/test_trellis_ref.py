@@ -3,8 +3,8 @@
 greedy drive model must pick the DC bits either of them planned."""
 import numpy as np
 
-from rayink import core
-from rayink.ref import framedesign as fd, pp17
+from rayink_dev import core
+from rayink_dev.ref import framedesign as fd, pp17
 
 BIS = (0x5A, 0x00, 0xC3)
 
