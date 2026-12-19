@@ -1388,6 +1388,14 @@ pub fn build(
     };
     if layout_only {
         info.bands = plan;
+        let json_path = format!("{out}.card.json");
+        if let Some(p) = Path::new(&json_path).parent() {
+            if !p.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(p);
+            }
+        }
+        fs::write(&json_path, serde_json::to_string_pretty(&info).unwrap())
+            .map_err(|e| format!("write {json_path}: {e}"))?;
         return Ok(info);
     }
 
