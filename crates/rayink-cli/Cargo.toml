@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Unified RayInk CLI: paint full-color or monochrome diffraction artwork onto standard Blu-ray discs"
 license = "MIT"
-repository = "https://github.com/rvalue/RayInk"
+repository = "https://github.com/r-value/RayInk"
 publish = false
 
 [lib]

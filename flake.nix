@@ -11,8 +11,7 @@
       nixpkgs,
     }:
     let
-      inherit (nixpkgs) lib;
-      forSystems = lib.genAttrs [
+      forSystems = nixpkgs.lib.genAttrs [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
@@ -21,13 +20,22 @@
     {
       overlays.default = import ./nix/overlay.nix;
 
-      legacyPackages = forSystems (
-        system: nixpkgs.legacyPackages.${system}.extend self.overlays.default
+      packages = forSystems (
+        system:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ self.overlays.default ];
+          };
+        in
+        {
+          inherit (pkgs) rayink;
+          default = pkgs.rayink;
+        }
       );
 
-      packages = forSystems (system: {
-        inherit (self.legacyPackages.${system}) rayink;
-        default = self.legacyPackages.${system}.rayink;
+      checks = forSystems (system: {
+        inherit (self.packages.${system}) rayink;
       });
     };
 }
