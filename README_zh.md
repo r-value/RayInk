@@ -51,12 +51,20 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 
 ### 环境依赖
 
-- **Rust** 工具链（`cargo`，stable）
+- **Rust** 工具链（`cargo`，stable）或已启用 flakes 的 **Nix**
 - **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **必需**，用于对目标盘片批次做螺旋线几何校准（也可用于 BD-RE 裸写刻录）
 - *（可选）* NVIDIA CUDA Toolkit（`nvcc`），用于进程内 GPU 加速生成与验收（`--gpu`）
 - *（可选，仅开发）* **Python 3.10+**（`numpy`、`pillow`），用于参考规范对拍测试（`python/rayink_dev/`）和绘图/拟合脚本（`tools/`）
 
 ### 1. 构建与安装
+
+**Nix**
+
+本项目的 flake 支持 Linux（x86-64 和 ARM64）和 macOS（Apple Silicon）。运行 `nix build` 构建默认包 `rayink`，然后用 `./result/bin/rayink` 执行下文的命令。也可以直接运行 `nix run . -- --help` 查看帮助。
+
+运行 `nix flake check` 可构建程序、运行 Rust 工作区测试并检查安装后的版本。
+
+**Cargo**
 
 ```bash
 # 编译纯 Rust CLI 二进制（target/release/rayink）

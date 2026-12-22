@@ -51,14 +51,20 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 
 ### Prerequisites
 
-- **Rust** toolchain (`cargo`, stable)
+- **Rust** toolchain (`cargo`, stable) or **Nix** with flakes enabled
 - **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **required** for calibrating the spiral geometry of your target disc batch (and optionally for raw BD-RE writing)
 - *(Optional)* NVIDIA CUDA Toolkit (`nvcc`) for in-process GPU-accelerated generation and verification (`--gpu`)
 - *(Optional, dev only)* **Python 3.10+** (`numpy`, `pillow`) for reference-spec cross-checks (`python/rayink_dev/`) and plotting/profiling scripts (`tools/`)
 
 ### 1. Build & Install
 
-With Nix flakes enabled (Linux or Apple Silicon macOS), run `nix build` and use `./result/bin/rayink` for the commands below. The package builds the standalone pure-Rust `rayink` binary.
+**Nix**
+
+The flake supports Linux (x86-64 and ARM64) and macOS (Apple Silicon). Run `nix build` to build the default package, `rayink`, and use `./result/bin/rayink` for the commands below. You can also try `nix run . -- --help` directly.
+
+Run `nix flake check` to build the CLI, run the Rust workspace tests, and verify the installed version.
+
+**Cargo**
 
 ```bash
 # Build the pure-Rust CLI binary (target/release/rayink)

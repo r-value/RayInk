@@ -1,13 +1,14 @@
 {
   lib,
   rustPlatform,
+  versionCheckHook,
 }:
 let
-  cargoToml = builtins.fromTOML (builtins.readFile ../../crates/rayink-cli/Cargo.toml);
+  cli = (lib.importTOML ../../crates/rayink-cli/Cargo.toml).package;
 in
 rustPlatform.buildRustPackage {
   pname = "rayink";
-  inherit (cargoToml.package) version;
+  inherit (cli) version;
 
   src = lib.fileset.toSource {
     root = ../..;
@@ -19,12 +20,18 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../../Cargo.lock;
-  cargoBuildFlags = [ "-p" "rayink-cli" ];
+  cargoBuildFlags = [
+    "--package"
+    cli.name
+  ];
   cargoTestFlags = [ "--workspace" ];
 
+  nativeInstallCheckInputs = [ versionCheckHook ];
+  doInstallCheck = true;
+
   meta = {
-    description = "Paint full-color and monochrome diffraction artwork onto standard Blu-ray discs using ordinary user data.";
-    homepage = "https://github.com/rvalue/RayInk";
+    inherit (cli) description;
+    homepage = cli.repository;
     license = lib.licenses.mit;
     mainProgram = "rayink";
   };
